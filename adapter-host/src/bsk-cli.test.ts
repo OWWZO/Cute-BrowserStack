@@ -424,6 +424,84 @@ describe('bsk session handling', () => {
     expect((call?.params as { session_id?: string }).session_id).toBe('s1');
   });
 
+  it('reads view files locally without creating a relay client', async () => {
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'bsk-view-'));
+    const file = path.join(dir, 'saved.json');
+    await fs.promises.writeFile(file, JSON.stringify({
+      context_id: 'ctx-1',
+      tab_id: 7,
+      observation: {
+        text: '@vom 1\nL1 page\n  @e1 button "订单号"',
+        observation_id: 'obs-1',
+        truncated: false,
+      },
+    }));
+    const factory = vi.fn(async () => new FakeClient());
+    const capture = makeCapture();
+    const program = buildBskCli({
+      clientFactory: factory,
+      stdout: capture.out,
+      stderr: capture.err,
+    });
+
+    await parse(program, ['view', file, '--find', '订单号', '--line-count', '2']);
+
+    expect(factory).not.toHaveBeenCalled();
+    expect(JSON.parse(capture.text())).toMatchObject({
+      historical: true,
+      browser_calls: 0,
+      source_context_id: 'ctx-1',
+      matching_lines: [3],
+    });
+  });
+
+  it('emits raw CSV for extract without appending a human status line', async () => {
+    const client = new FakeClient();
+    client.onCall = async () => ({
+      schema_version: 1,
+      kind: 'table',
+      tab_id: 7,
+      source: {
+        page_url: 'https://example.test/',
+        frame_url: 'https://example.test/',
+        frame_id: 'main',
+        title: 'Orders',
+        captured_at: '2026-11-07T00:00:00Z',
+      },
+      columns: [
+        { key: 'c1', name: 'Order', header_path: ['Order'], name_source: 'header' },
+      ],
+      rows: [{ c1: 'A1' }],
+      row_sources: [{ row: 0, source_row: 2, row_kind: 'data', locator: 'tr:nth-child(2)' }],
+      spans: [],
+      coverage: {
+        scope: 'loaded_dom',
+        rows_returned: 1,
+        truncated: false,
+        dataset_complete: 'unknown',
+      },
+      warnings: [],
+    });
+    const capture = makeCapture();
+    const program = buildBskCli({ client, stdout: capture.out, stderr: capture.err });
+
+    await parse(program, [
+      '--session',
+      's1',
+      'extract',
+      'table',
+      '--selector',
+      '#orders',
+      '--format',
+      'csv',
+    ]);
+
+    expect(capture.text()).toBe(
+      'Order,_source_url,_source_frame_url,_source_row\r\n'
+      + 'A1,https://example.test/,https://example.test/,2\r\n',
+    );
+  });
+
   it('injects global action evidence into wire params before the RPC', async () => {
     const client = new FakeClient();
     const program = buildBskCli({ client });
@@ -971,5 +1049,73 @@ describe('bsk screenshot write failures', () => {
     expect(JSON.parse(text).error).toMatchObject({ retry: 'retry_after_fix' });
     cwdSpy.mockRestore();
     await fs.promises.rm(dir, { recursive: true, force: true });
+  });
+});
+
+describe('bsk 0.4.2 command exit semantics', () => {
+  it('returns exit 1 with the action receipt when step action fails', async () => {
+    const client = new FakeClient();
+    client.onCall = async (method) => {
+      if (method === METHODS.toolClick) {
+        throw new BskRpcError({ code: 'timeout', message: 'unknown outcome' });
+      }
+      throw new Error(`unexpected ${method}`);
+    };
+    const capture = makeCapture();
+    const code = await runBskCli([
+      'node',
+      'bsk',
+      '--json',
+      '--session',
+      's1',
+      'step',
+      '--action',
+      'click',
+      '--params',
+      '{"ref":"@e1"}',
+    ], {
+      client,
+      stdout: capture.out,
+      stderr: capture.err,
+    });
+
+    expect(code).toBe(1);
+    expect(JSON.parse(capture.text())).toMatchObject({
+      ok: false,
+      phase: 'action',
+      action_replayed: false,
+      rpc_calls: 1,
+    });
+    expect(client.calls.map((call) => call.method)).toEqual([METHODS.toolClick]);
+  });
+
+  it('keeps wait-for-element timeout at exit 0', async () => {
+    const client = new FakeClient();
+    client.onCall = async () => ({
+      tab_id: 7,
+      satisfied: false,
+      attached: true,
+      visible: false,
+      elapsed_ms: 10_000,
+    });
+    const capture = makeCapture();
+    const code = await runBskCli([
+      'node',
+      'bsk',
+      '--json',
+      '--session',
+      's1',
+      'wait-for-element',
+      '#mask',
+      '--state',
+      'hidden',
+    ], {
+      client,
+      stdout: capture.out,
+      stderr: capture.err,
+    });
+
+    expect(code).toBe(0);
+    expect(JSON.parse(capture.text())).toMatchObject({ satisfied: false });
   });
 });

@@ -18,6 +18,12 @@ describe('METHOD_EFFECT', () => {
     expect(methodEffect(METHODS.toolSnapshot)).toBe('PassiveRead');
     expect(methodEffect(METHODS.toolWaitMs)).toBe('PassiveRead');
     expect(methodEffect(METHODS.toolWaitForNavigation)).toBe('PassiveRead');
+    expect(methodEffect(METHODS.toolWaitForElement)).toBe('PassiveRead');
+    expect(methodEffect(METHODS.toolExtract)).toBe('PassiveRead');
+    expect(methodEffect(METHODS.toolDialogStatus)).toBe('PassiveRead');
+    expect(methodEffect(METHODS.toolOperationAwait)).toBe('PassiveRead');
+    expect(methodEffect(METHODS.toolDialogDismiss)).toBe('ControlPlane');
+    expect(methodEffect(METHODS.toolOperationCancel)).toBe('ControlPlane');
     expect(methodEffect(METHODS.cancel)).toBe('ControlPlane');
     expect(methodEffect(METHODS.toolSessionStart)).toBe('ControlPlane');
     expect(methodEffect(METHODS.sessionStop)).toBe('ControlPlane');
@@ -48,6 +54,18 @@ describe('METHOD_EFFECT', () => {
     expect(requiresInterruptGateWithParams(METHODS.toolDebug, undefined)).toBe(false);
   });
 
+  it('gates only video start while leaving status and teardown available', () => {
+    expect(
+      requiresInterruptGateWithParams(METHODS.toolVideo, { action: 'start' }),
+    ).toBe(true);
+    for (const action of ['capabilities', 'list', 'status', 'stop', 'read', 'exported', 'discard']) {
+      expect(
+        requiresInterruptGateWithParams(METHODS.toolVideo, { action }),
+        action,
+      ).toBe(false);
+    }
+  });
+
   it('classifies mutation helpers consistently with the Rust tests', () => {
     for (const method of [
       METHODS.toolTabCreate,
@@ -60,6 +78,7 @@ describe('METHOD_EFFECT', () => {
       METHODS.toolNavigateForward,
       METHODS.toolReload,
       METHODS.toolClick,
+      METHODS.toolDrag,
       METHODS.toolWheel,
       METHODS.toolScrollTo,
       METHODS.toolFocus,
@@ -69,6 +88,7 @@ describe('METHOD_EFFECT', () => {
       METHODS.toolSelect,
       METHODS.toolEvaluate,
       METHODS.toolRecordStart,
+      METHODS.toolDialogAccept,
       METHODS.toolWindowResize,
       METHODS.toolEmulate,
     ]) {
@@ -80,10 +100,12 @@ describe('METHOD_EFFECT', () => {
       METHODS.toolHover,
       METHODS.toolObserve,
       METHODS.toolGetHtml,
+      METHODS.toolExtract,
       METHODS.toolScreenshot,
       METHODS.toolConsole,
       METHODS.toolNetwork,
       METHODS.toolWaitForNavigation,
+      METHODS.toolWaitForElement,
       METHODS.toolWaitMs,
       METHODS.toolRecordStop,
       METHODS.toolRecordAwait,
