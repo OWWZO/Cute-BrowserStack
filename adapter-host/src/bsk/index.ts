@@ -12,5 +12,7 @@ export * from './effects.js';
 export * from './endpoint.js';
 export * from './errors.js';
 export * from './handshake.js';
+export * from './local/discovery.js';
+export * from './local/local-ipc-client.js';
 export * from './methods.js';
 export * from './protocol.js';

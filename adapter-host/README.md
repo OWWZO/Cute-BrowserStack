@@ -177,7 +177,9 @@ When the site you need is not yet covered, use the `opencli-adapter-author` skil
 | `OPENCLI_CDP_ENDPOINT` | — | Chrome DevTools Protocol endpoint for remote browser or Electron apps |
 | `OPENCLI_CDP_TARGET` | — | Filter CDP targets by URL substring (e.g. `detail.1688.com`) |
 | `BROWSER_BACKEND` | `opencli` | Select the browser driver. `opencli` = the original BrowserBridge/CDPBridge (default, unchanged behavior). `bsk` = the bsk extension backend via `src/bsk/**` (bsk wire protocol over a WebSocket relay). |
-| `OPENCLI_BSK_RELAY_URL` | — | **bsk only.** WebSocket URL of the bsk relay gateway (Java WS gateway). Required for `BROWSER_BACKEND=bsk` and for the standalone `bsk-cli`. ⚠️ Not `OPENCLI_RELAY_URL` — that one is the legacy relay's *HTTP* base URL, and one variable cannot carry both semantics (see `specs/021-browser-adapter-pipeline-bsk-backend/KNOWN-FIXES.md` P0-3). |
+| `OPENCLI_BSK_TRANSPORT` | `remote` | **bsk only.** `remote` connects the standalone `bsk-cli` to the Java WebSocket gateway. `local` connects directly to the local Rust daemon over a Windows named pipe or Unix UDS. |
+| `BSK_HOME` | `~/.bsk` | **bsk local only.** Directory containing `daemon.json`; `bsk-cli --transport local` reads its `sock_path` and never starts the daemon itself. |
+| `OPENCLI_BSK_RELAY_URL` | — | **bsk remote only.** WebSocket URL of the bsk relay gateway (Java WS gateway). Required for `BROWSER_BACKEND=bsk` and `bsk-cli --transport remote`. ⚠️ Not `OPENCLI_RELAY_URL` — that one is the legacy relay's *HTTP* base URL, and one variable cannot carry both semantics (see `specs/021-browser-adapter-pipeline-bsk-backend/KNOWN-FIXES.md` P0-3). |
 | `OPENCLI_BSK_VISITOR_ID` | — | **bsk only.** User id sent as the `user_id` query parameter; the gateway uses it to route the CLI's requests to that user's extension. |
 | `OPENCLI_BSK_SESSION_ID` | — | **bsk only.** Default `--session <id>`. The host injects one per request so consecutive `bsk-cli` invocations share a session and `@eN` refs stay valid. |
 | `OPENCLI_RELAY_BROWSER_ID` | — | **bsk only.** Browser instance id used to select which connected cloud browser to drive. |
@@ -195,7 +197,34 @@ When the site you need is not yet covered, use the `opencli-adapter-author` skil
 
 The bsk command layer is also available as a **library** (`import { click, fill, navigate } from './src/bsk/index.js'`) and as a **CLI** (`npx tsx src/bsk-cli.ts --help`) — both reach the same implementation in `src/bsk/commands/`. `bsk-cli` speaks bsk natively and is the entry for bsk-series commands; `opencli browser *` keeps its original command surface untouched.
 
-`bsk-cli` treats `--session` as a **root** option (`bsk-cli --session s1 click @e3`), and the host injects it via `OPENCLI_BSK_SESSION_ID`. Root options written after the subcommand (`bsk-cli click @e3 --session s1`) are hoisted before parsing, so both orders work. Sessions live in the extension's in-memory `SessionManager`, so they vanish on extension reconnect; when a command fails with `not_found: session <id> unknown`, `bsk-cli` starts the session (`tool.session_start`) once and retries — callers never manage sessions by hand.
+### Local bsk-cli transport
+
+The same TypeScript `bsk-cli` can drive a local Rust daemon without invoking
+the official `bsk.exe` CLI:
+
+```powershell
+# The Rust daemon must already be running and write $env:BSK_HOME\daemon.json.
+$env:BSK_HOME = "$env:USERPROFILE\.bsk"
+
+node dist/src/bsk-cli.js --transport local status --json
+node dist/src/bsk-cli.js --transport local browsers --json
+node dist/src/bsk-cli.js --transport local session start --json
+node dist/src/bsk-cli.js --transport local navigate https://example.com --session <returned-id>
+node dist/src/bsk-cli.js --transport local observe --session <returned-id>
+node dist/src/bsk-cli.js --transport local session stop <returned-id>
+```
+
+Local mode uses `session.start` / `session.stop` instead of the extension-level
+`tool.session_start` / `tool.session_stop`, because the Rust daemon owns the
+local session registry. A local `session start` returns the daemon-allocated
+session id; pass that id to subsequent commands. `--daemon-socket <path>` can
+override `daemon.json.sock_path` for test or custom deployments.
+
+`cookies`, `frames`, and `cdp` remain remote-only because they are Cute
+extension methods, not upstream BSK daemon methods. Local `upload` and
+`download` use the daemon's transfer methods and require `--transport local`.
+
+`bsk-cli` treats `--session` as a **root** option (`bsk-cli --session s1 click @e3`), and the host injects it via `OPENCLI_BSK_SESSION_ID`. Root options written after the subcommand (`bsk-cli click @e3 --session s1`) are hoisted before parsing, so both orders work. In remote mode sessions live in the extension's in-memory `SessionManager`, so they vanish on extension reconnect; when a command fails with `not_found: session <id> unknown`, `bsk-cli` starts the session (`tool.session_start`) once and retries. In local mode the Rust daemon owns session ids, so `session start` must omit `--session` and the returned id becomes the stable identity for later commands.
 
 `browser.list` is answered **by the gateway**, not forwarded: it is a daemon-level method and the extension does not implement it (forwarding would return `unknown_method`). `session.start` / `session.stop` are daemon-level too, so `bsk-cli session start|stop` use the extension-level `tool.session_start` / `tool.session_stop` instead.
 

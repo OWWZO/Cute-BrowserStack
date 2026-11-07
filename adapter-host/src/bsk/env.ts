@@ -11,6 +11,12 @@
 /** Preferred bsk gateway variable (WebSocket URL). */
 export const BSK_RELAY_URL_ENV = 'OPENCLI_BSK_RELAY_URL';
 
+/** Transport selector: `remote` (default) or `local`. */
+export const BSK_TRANSPORT_ENV = 'OPENCLI_BSK_TRANSPORT';
+
+/** Local daemon home directory (`~/.bsk` by default). */
+export const BSK_HOME_ENV = 'BSK_HOME';
+
 /** Legacy Cute relay variable (HTTP base URL; WebSocket only as fallback). */
 export const LEGACY_RELAY_URL_ENV = 'OPENCLI_RELAY_URL';
 

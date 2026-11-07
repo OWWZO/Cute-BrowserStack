@@ -39,8 +39,21 @@ export const ERROR_CODES: readonly ErrorCode[] = [
   'no_browser_connected',
 ];
 
-/** Client-side synthetic code used when the relay/extension connection drops. */
-export type ClientErrorCode = 'extension_disconnected';
+/**
+ * Client-side synthetic codes.
+ *
+ * `extension_disconnected` is emitted by the remote relay client. The
+ * `local_daemon_*` codes are emitted before a local RPC is dispatched, so they
+ * never appear on the BSK wire.
+ */
+export type ClientErrorCode =
+  | 'extension_disconnected'
+  | 'local_daemon_unavailable'
+  | 'local_daemon_discovery_failed'
+  | 'local_daemon_busy'
+  | 'local_daemon_access_denied'
+  | 'local_daemon_timeout'
+  | 'unsupported_transport';
 
 export type RpcErrorCode = ErrorCode | ClientErrorCode;
 
@@ -191,6 +204,35 @@ const RULES: ReadonlyArray<{ test: (code: string, message: string) => boolean; i
     info: {
       class: 'safe_to_retry',
       hint: 'The browser extension disconnected before answering. Reconnect it, then retry.',
+    },
+  },
+  {
+    test: (code) => code === 'local_daemon_unavailable' || code === 'local_daemon_busy',
+    info: {
+      class: 'safe_to_retry',
+      hint: 'Start or unblock the local BSK daemon, then retry.',
+    },
+  },
+  {
+    test: (code) => code === 'local_daemon_timeout',
+    info: {
+      class: 'safe_to_retry',
+      hint: 'The local daemon did not answer in time. Confirm it is healthy, then retry.',
+    },
+  },
+  {
+    test: (code) =>
+      code === 'local_daemon_discovery_failed' || code === 'local_daemon_access_denied',
+    info: {
+      class: 'retry_after_fix',
+      hint: 'Fix BSK_HOME, daemon.json, or the current user\'s IPC permissions, then retry.',
+    },
+  },
+  {
+    test: (code) => code === 'unsupported_transport',
+    info: {
+      class: 'retry_after_fix',
+      hint: 'This command is unavailable on the selected transport. Choose the other transport.',
     },
   },
   {

@@ -1,5 +1,5 @@
 /**
- * Standalone BrowserSkill CLI for the remote relay.
+ * Standalone BrowserSkill CLI.
  *
  * This file is intentionally only a Commander adapter. Argument validation,
  * wire-shape construction, timeouts, and protocol calls remain in
@@ -42,6 +42,9 @@ import {
   withActionMetadata,
 } from './bsk/commands/args.js';
 import { BskRpcError, BskUsageError, classifyFailure } from './bsk/errors.js';
+import { BSK_HOME_ENV, BSK_TRANSPORT_ENV } from './bsk/env.js';
+import { discoverLocalDaemon } from './bsk/local/discovery.js';
+import { LocalIpcClient } from './bsk/local/local-ipc-client.js';
 import type {
   ActionExpectation,
   MouseButton,
@@ -62,11 +65,18 @@ export type BskCliClient = BskCaller & {
   close?: () => Promise<void>;
 };
 
-/** Factory seam used by tests; the production factory is `BskClient.connect`. */
-export type BskCliClientFactory = (options: {
-  url: string;
+export type BskCliTransport = 'remote' | 'local';
+
+export interface BskCliClientFactoryOptions {
+  transport?: BskCliTransport;
+  url?: string;
   browserId?: string;
-}) => Promise<BskCliClient>;
+  bskHome?: string;
+  daemonSocket?: string;
+}
+
+/** Factory seam used by tests; the production factory chooses WS or local IPC. */
+export type BskCliClientFactory = (options: BskCliClientFactoryOptions) => Promise<BskCliClient>;
 
 type CommandLayer = Pick<
   typeof commandLayer,
@@ -102,6 +112,7 @@ type CommandLayer = Pick<
   | 'select'
   | 'upload'
   | 'download'
+  | 'downloadBytes'
   | 'readTransfer'
   | 'snapshot'
   | 'observe'
@@ -135,6 +146,7 @@ type CommandLayer = Pick<
   | 'tabBorrow'
   | 'tabReturn'
   | 'browserList'
+  | 'systemStatus'
   | 'emulate'
   | 'windowResize'
 >;
@@ -149,7 +161,12 @@ export interface BskCliBuildOptions {
 }
 
 interface RootOptions {
+  transport: BskCliTransport;
   relay?: string;
+  relaySource?: 'cli' | 'env';
+  bskHome?: string;
+  bskHomeSource?: 'cli' | 'env';
+  daemonSocket?: string;
   browser?: string;
   session?: string;
   /** {@code --session} 是命令行显式给的（cli）还是环境变量注入的（env）。 */
@@ -194,6 +211,12 @@ function parseInteger(value: string, label: string): number {
     throw new InvalidArgumentError(`${label} must be an integer`);
   }
   return parsed;
+}
+
+function parseTransport(value: unknown): BskCliTransport {
+  if (value === undefined || value === null || value === '') return 'remote';
+  if (value === 'remote' || value === 'local') return value;
+  throw new BskUsageError(`--transport must be "remote" or "local" (got ${String(value)})`);
 }
 
 function parseFiniteNumber(value: string, label: string): number {
@@ -266,7 +289,12 @@ function readRootOptions(command: Command): RootOptions {
   const root = rootFor(command);
   const values = root.opts() as Record<string, unknown>;
   return {
+    transport: parseTransport(values.transport),
     relay: typeof values.relay === 'string' ? values.relay : undefined,
+    relaySource: root.getOptionValueSource('relay') === 'cli' ? 'cli' : 'env',
+    bskHome: typeof values.bskHome === 'string' ? values.bskHome : undefined,
+    bskHomeSource: root.getOptionValueSource('bskHome') === 'cli' ? 'cli' : 'env',
+    daemonSocket: typeof values.daemonSocket === 'string' ? values.daemonSocket : undefined,
     browser: typeof values.browser === 'string' ? values.browser : undefined,
     session: typeof values.session === 'string' ? values.session : undefined,
     // 区分「agent 显式指定」和「Java 注入的默认值」：session start 只有前者
@@ -293,6 +321,15 @@ function requiredSession(root: RootOptions, commandName: string): string {
   return session;
 }
 
+function requireRemoteTransport(root: RootOptions, commandName: string): void {
+  if (root.transport === 'local') {
+    throw new BskUsageError(
+      `${commandName} is only available with --transport remote; `
+      + 'the local Rust daemon does not implement this Cute extension method',
+    );
+  }
+}
+
 /**
  * 根级选项与各自的取值个数。
  *
@@ -302,8 +339,11 @@ function requiredSession(root: RootOptions, commandName: string): string {
  * 子命令的 {@code --url} 永远收不到值）。</p>
  */
 const ROOT_OPTION_ARITY: Record<string, number> = {
+  '--transport': 1,
   '--session': 1,
   '--browser': 1,
+  '--bsk-home': 1,
+  '--daemon-socket': 1,
   '--tab-id': 1,
   '--context': 1,
   '--observation': 1,
@@ -604,6 +644,18 @@ class BskCliRuntime {
   constructor(options: BskCliBuildOptions) {
     this.providedClient = options.client;
     this.factory = options.clientFactory ?? (async (clientOptions) => {
+      if (clientOptions.transport === 'local') {
+        const endpoint = await discoverLocalDaemon({
+          bskHome: clientOptions.bskHome,
+          socketPath: clientOptions.daemonSocket,
+        });
+        return new LocalIpcClient({ socketPath: endpoint.socketPath });
+      }
+      if (!clientOptions.url) {
+        throw new BskUsageError(
+          'missing relay URL: pass --relay <ws-url> or set OPENCLI_BSK_RELAY_URL',
+        );
+      }
       const connectOptions: BskClientOptions = {
         url: clientOptions.url,
         ...(clientOptions.browserId === undefined ? {} : { browserId: clientOptions.browserId }),
@@ -630,6 +682,22 @@ class BskCliRuntime {
   private async getClient(root: RootOptions): Promise<BskCliClient> {
     if (this.providedClient) return this.providedClient;
     if (!this.clientPromise) {
+      const browser = root.browser?.trim();
+      if (root.transport === 'local') {
+        if (root.relaySource === 'cli' && root.relay?.trim()) {
+          throw new BskUsageError('--relay is only valid with --transport remote');
+        }
+        this.clientPromise = this.factory({
+          transport: 'local',
+          ...(browser ? { browserId: browser } : {}),
+          ...(root.bskHome?.trim() ? { bskHome: root.bskHome.trim() } : {}),
+          ...(root.daemonSocket?.trim() ? { daemonSocket: root.daemonSocket.trim() } : {}),
+        });
+        return this.clientPromise;
+      }
+      if ((root.bskHomeSource === 'cli' && root.bskHome?.trim()) || root.daemonSocket?.trim()) {
+        throw new BskUsageError('--bsk-home and --daemon-socket are only valid with --transport local');
+      }
       const url = root.relay?.trim();
       if (!url) {
         throw new BskUsageError(
@@ -645,7 +713,6 @@ class BskCliRuntime {
       if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
         throw new BskUsageError(`relay URL must use ws:// or wss:// (got ${parsed.protocol})`);
       }
-      const browser = root.browser?.trim();
       this.clientPromise = this.factory({
         url,
         ...(browser ? { browserId: browser } : {}),
@@ -763,7 +830,9 @@ class BskCliRuntime {
       return await this.waitForAbortable(handler(caller, root), signal);
     } catch (error) {
       const sessionId = root.session?.trim();
-      if (!sessionId || !isUnknownSessionError(error)) throw error;
+      // The local daemon assigns session ids. Recreating a caller-chosen id is
+      // therefore impossible without changing the Rust daemon contract.
+      if (root.transport === 'local' || !sessionId || !isUnknownSessionError(error)) throw error;
       await this.waitForAbortable(
         this.command('sessionStart')(caller, {
           sessionId,
@@ -957,14 +1026,28 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
   const runtime = new BskCliRuntime(options);
   const program = new Command('bsk');
   program
-    .description('browser-skill remote relay client')
+    .description('browser-skill CLI (remote WebSocket or local daemon IPC)')
     .exitOverride()
+    .option(
+      '--transport <transport>',
+      'transport: remote WebSocket gateway or local Rust daemon IPC',
+      process.env[BSK_TRANSPORT_ENV] ?? 'remote',
+    )
     .option(
       '--relay <ws-url>',
       'relay WebSocket URL',
       // 优先用 bsk 专用变量：OPENCLI_RELAY_URL 在 opencli 侧是 relay 的 HTTP 语义，
       // 拿来当 WS 地址会直接失败（见 specs/021 KNOWN-FIXES P0-3）。
       process.env.OPENCLI_BSK_RELAY_URL ?? process.env.OPENCLI_RELAY_URL,
+    )
+    .option(
+      '--bsk-home <path>',
+      'local daemon home containing daemon.json',
+      process.env[BSK_HOME_ENV],
+    )
+    .option(
+      '--daemon-socket <path>',
+      'explicit local daemon named pipe or Unix socket path',
     )
     .option('--browser <id>', 'browser instance id', process.env.OPENCLI_RELAY_BROWSER_ID)
     .option(
@@ -1556,33 +1639,36 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
   cookies
     .option('--domain <domain>', 'cookie domain filter')
     .option('--url <url>', 'cookie scope by url (wins over --domain)');
-  addAction(runtime, cookies, 'cookies', (_positional, local, client, root) =>
-    runtime.command('cookies')(client, {
+  addAction(runtime, cookies, 'cookies', (_positional, local, client, root) => {
+    requireRemoteTransport(root, 'cookies');
+    return runtime.command('cookies')(client, {
       sessionId: requiredSession(root, 'cookies'),
       tabId: root.tabId,
       domain: typeof local.domain === 'string' ? local.domain : undefined,
       url: typeof local.url === 'string' ? local.url : undefined,
-    }),
-  );
+    });
+  });
 
   const frames = program.command('frames').description('list the tab frame graph');
-  addAction(runtime, frames, 'frames', (_positional, _local, client, root) =>
-    runtime.command('frames')(client, {
+  addAction(runtime, frames, 'frames', (_positional, _local, client, root) => {
+    requireRemoteTransport(root, 'frames');
+    return runtime.command('frames')(client, {
       sessionId: requiredSession(root, 'frames'),
       tabId: root.tabId,
-    }),
-  );
+    });
+  });
 
   const cdp = program.command('cdp <method>').description('dispatch one allowlisted CDP method');
   cdp.option('--params <json>', 'CDP params as a JSON object');
-  addAction(runtime, cdp, 'cdp', (positional, local, client, root) =>
-    runtime.command('cdp')(client, {
+  addAction(runtime, cdp, 'cdp', (positional, local, client, root) => {
+    requireRemoteTransport(root, 'cdp');
+    return runtime.command('cdp')(client, {
       sessionId: requiredSession(root, 'cdp'),
       tabId: root.tabId,
       method: asString(positional[0], 'method'),
       params: typeof local.params === 'string' ? parseJsonObject(local.params, '--params') : undefined,
-    }),
-  );
+    });
+  });
 
   const requestHelp = program.command('request-help [prompt]').description('request human assistance');
   requestHelp
@@ -1604,36 +1690,99 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
     });
   });
 
-  // ── Remote-only file commands ─────────────────────────────────────────────
+  // ── File commands ─────────────────────────────────────────────────────────
   const unsupportedRemote = (name: string): BskUsageError =>
     new BskUsageError(
       `${name} is unsupported over remote relay sessions; the browser extension rejects tool.${name}`,
     );
 
-  const addUnsupportedRemoteAction = (command: Command, name: string): void => {
-    // Registered so `--help` documents them, but never dispatched: the extension
-    // rejects `tool.upload` / `tool.download` for remote sessions. Fail before
-    // resolving a relay client so no socket is opened.
-    command.action(() => {
-      throw unsupportedRemote(name);
+  const addLocalFileAction = (
+    command: Command,
+    name: string,
+    handler: (
+      positional: readonly unknown[],
+      local: LocalOptions,
+      client: BskCaller,
+      root: RootOptions,
+    ) => Promise<unknown>,
+  ): void => {
+    command.action(async (...raw: unknown[]) => {
+      const actionCommand = raw[raw.length - 1] as Command;
+      const local = (raw[raw.length - 2] ?? {}) as LocalOptions;
+      const positional = raw.slice(0, -2);
+      const root = readRootOptions(actionCommand);
+      if (root.transport !== 'local') throw unsupportedRemote(name);
+      await runtime.execute(actionCommand, name, (client, runtimeRoot) =>
+        handler(positional, local, client, runtimeRoot),
+      );
     });
   };
 
-  const upload = program.command('upload [target]').description('upload files (unsupported over remote relay)');
+  const upload = program.command('upload [target]').description('upload files to a page');
   addCommonTargetOptions(upload);
   upload
     .option('--file <path>', 'file (repeatable)', collect, [])
-    .option('--mode <mode>', 'input or drop')
+    .addOption(new CommanderOption('--mode <mode>', 'input or drop').choices(['input', 'drop']))
     .option('--timeout <duration>', 'upload timeout', parseTimeout);
-  addUnsupportedRemoteAction(upload, 'upload');
+  addLocalFileAction(upload, 'upload', async (positional, local, client, root) => {
+    const filePaths = (local.file as string[] | undefined) ?? [];
+    if (filePaths.length === 0) throw new BskUsageError('upload requires at least one --file');
+    const files = await Promise.all(filePaths.map(async (filePath) => {
+      try {
+        return {
+          name: path.basename(filePath),
+          bytes: await fs.promises.readFile(filePath),
+        };
+      } catch (error) {
+        throw new BskUsageError(
+          `cannot read upload file "${filePath}": ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }));
+    return runtime.command('upload')(client, {
+      sessionId: requiredSession(root, 'upload'),
+      tabId: root.tabId,
+      target: typeof positional[0] === 'string' ? positional[0] : undefined,
+      ref: typeof local.ref === 'string' ? local.ref : undefined,
+      selector: typeof local.selector === 'string' ? local.selector : undefined,
+      files,
+      mode: typeof local.mode === 'string' ? local.mode as 'input' | 'drop' : undefined,
+      timeoutMs: typeof local.timeout === 'number' ? local.timeout : undefined,
+    });
+  });
 
-  const download = program.command('download [target]').description('download a file (unsupported over remote relay)');
+  const download = program.command('download [target]').description('download a file');
   addCommonTargetOptions(download);
   download
     .option('--out <path>')
     .option('--overwrite')
     .option('--timeout <duration>', 'download timeout', parseTimeout);
-  addUnsupportedRemoteAction(download, 'download');
+  addLocalFileAction(download, 'download', async (positional, local, client, root) => {
+    const out = typeof local.out === 'string' ? local.out : undefined;
+    if (!out?.trim()) throw new BskUsageError('download requires --out <path> in local mode');
+    const absolute = path.resolve(out);
+    if (local.overwrite !== true && fs.existsSync(absolute)) {
+      throw new BskUsageError(`output exists: ${out} (use --overwrite)`);
+    }
+    const { result, bytes } = await runtime.command('downloadBytes')(client, {
+      sessionId: requiredSession(root, 'download'),
+      tabId: root.tabId,
+      target: typeof positional[0] === 'string' ? positional[0] : undefined,
+      ref: typeof local.ref === 'string' ? local.ref : undefined,
+      selector: typeof local.selector === 'string' ? local.selector : undefined,
+      timeoutMs: typeof local.timeout === 'number' ? local.timeout : undefined,
+      overwrite: local.overwrite === true,
+    });
+    await fs.promises.mkdir(path.dirname(absolute), { recursive: true });
+    await fs.promises.writeFile(absolute, bytes);
+    const relativePath = path.relative(process.cwd(), absolute).split(path.sep).join('/');
+    return {
+      ...result,
+      path: relativePath,
+      byte_size: bytes.length,
+      artifacts: [{ relativePath, size: bytes.length, mime: 'application/octet-stream' }],
+    };
+  });
 
   // ── Native dialog and suspended operation recovery ───────────────────────
   const dialog = program.command('dialog').description('inspect and decide native JavaScript dialogs');
@@ -2071,23 +2220,13 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
     .option('--focus', 'bring the Agent Window to the foreground')
     .option('--no-focus', 'open the agent window in the background');
   addAction(runtime, sessionStart, 'session start', async (_positional, local, client, root, command) => {
-    // 走扩展层的方法（tool.session_start），不是 daemon 层的 session.start：
-    // 后者扩展不实现，经中继访问只会得到 unknown_method。
-    //
-    // id 的选择规则：
-    // - agent 显式传 `--session <id>`：复用它（重复 start 幂等，见下面的 catch）。
-    // - 否则（包括只有 Java 注入的默认值）：**生成新 id**，开一个新会话。
-    //   这样 agent 能主动开多个会话，而不是永远挤在注入的那一个里。
     const requestId = typeof local.requestId === 'string' ? local.requestId : undefined;
     const taskName = typeof local.name === 'string' ? local.name : undefined;
     if (taskName !== undefined && requestId === undefined) {
       throw new BskUsageError('--name requires --request-id');
     }
-    const explicitSession = root.sessionSource === 'cli' ? root.session?.trim() : undefined;
-    const sessionId = explicitSession || generateSessionId();
     const focusSource = command.getOptionValueSource('focus');
-    const params = {
-      sessionId,
+    const commonParams = {
       agentName: typeof local.agentName === 'string' ? local.agentName : undefined,
       project: typeof local.project === 'string' ? local.project : undefined,
       controllerColor: typeof local.controllerColor === 'string' ? local.controllerColor : undefined,
@@ -2098,6 +2237,37 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
       width: typeof local.width === 'number' ? local.width : undefined,
       height: typeof local.height === 'number' ? local.height : undefined,
       focused: focusSource === 'cli' ? local.focus === true : undefined,
+    };
+
+    if (root.transport === 'local') {
+      // The Rust daemon owns the session registry and allocates the id. A
+      // caller-chosen id would be silently ignored, so reject it early.
+      if (root.session?.trim()) {
+        throw new BskUsageError(
+          'local session start allocates the session id; omit --session on `session start` '
+          + 'and pass the returned id to later commands',
+        );
+      }
+      if (requestId !== undefined) {
+        return runtime.command('sessionStartTracked')(client, {
+          sessionId: '',
+          ...commonParams,
+          requestId,
+          taskName,
+        });
+      }
+      return runtime.command('sessionStartDaemon')(client, {
+        sessionId: '',
+        ...commonParams,
+      });
+    }
+
+    // Remote uses the extension-level method: the caller supplies the id.
+    const explicitSession = root.sessionSource === 'cli' ? root.session?.trim() : undefined;
+    const sessionId = explicitSession || generateSessionId();
+    const params = {
+      sessionId,
+      ...commonParams,
     };
     if (requestId !== undefined) {
       return runtime.command('sessionStartTracked')(client, params);
@@ -2130,6 +2300,9 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
     const sessionId = typeof positional[0] === 'string' ? positional[0] : root.session?.trim();
     if (!sessionId) {
       throw new BskUsageError('session stop requires <session-id> (or --session <id>)');
+    }
+    if (root.transport === 'local') {
+      return runtime.command('sessionStopDaemon')(client, { sessionId });
     }
     return runtime.command('sessionStop')(client, { sessionId });
   });
@@ -2237,6 +2410,16 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
   );
   addAction(runtime, browsers, 'browsers', (_positional, local, client) =>
     runtime.command('browserList')(client, {
+      waitForBrowserMs: typeof local.waitForBrowserMs === 'number' ? local.waitForBrowserMs : undefined,
+    }),
+  );
+
+  const status = program.command('status').description('show daemon and browser status');
+  status.option('--wait-for-browser-ms <n>', 'wait for a browser', (value: string) =>
+    parseInteger(value, '--wait-for-browser-ms'),
+  );
+  addAction(runtime, status, 'status', (_positional, local, client) =>
+    runtime.command('systemStatus')(client, {
       waitForBrowserMs: typeof local.waitForBrowserMs === 'number' ? local.waitForBrowserMs : undefined,
     }),
   );

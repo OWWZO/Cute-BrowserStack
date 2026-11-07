@@ -52,6 +52,7 @@ const EXPECTED_COMMANDS = [
   'session',
   'tab',
   'browsers',
+  'status',
   'emulate',
   'window',
 ] as const;
@@ -806,6 +807,176 @@ describe('bsk browser primitives (extension-only methods)', () => {
     expect(isMethod('tool.cookies')).toBe(true);
     expect(isMethod('tool.frames')).toBe(true);
     expect(isMethod('tool.cdp')).toBe(true);
+  });
+});
+
+describe('bsk local transport', () => {
+  it('uses system.status for local status', async () => {
+    const client = new FakeClient();
+    client.onCall = async (method) => {
+      expect(method).toBe(METHODS.systemStatus);
+      return { daemon_version: '0.4.2', browsers: [] };
+    };
+    const capture = makeCapture();
+    const program = buildBskCli({ client, stdout: capture.out, stderr: capture.err });
+
+    await parse(program, ['--transport', 'local', '--json', 'status']);
+
+    expect(JSON.parse(capture.text())).toMatchObject({ daemon_version: '0.4.2' });
+    expect(client.calls[0]).toMatchObject({
+      method: METHODS.systemStatus,
+      params: undefined,
+    });
+  });
+
+  it('selects the local factory options without requiring a relay URL', async () => {
+    const factory = vi.fn(async () => new FakeClient());
+    const program = buildBskCli({ clientFactory: factory });
+
+    await parse(program, [
+      '--transport',
+      'local',
+      '--daemon-socket',
+      String.raw`\\.\pipe\bsk-test-cli`,
+      'browsers',
+    ]);
+
+    expect(factory).toHaveBeenCalledWith({
+      transport: 'local',
+      daemonSocket: String.raw`\\.\pipe\bsk-test-cli`,
+    });
+  });
+
+  it('starts a local session with session.start and returns the daemon id', async () => {
+    const client = new FakeClient();
+    client.onCall = async (method) => {
+      expect(method).toBe(METHODS.sessionStart);
+      return {
+        session_id: 'daemon-s1',
+        browser_instance_id: 'browser-1',
+        agent_window_id: 7,
+      };
+    };
+    const capture = makeCapture();
+    const program = buildBskCli({ client, stdout: capture.out, stderr: capture.err });
+
+    await parse(program, ['--transport', 'local', '--json', 'session', 'start']);
+
+    expect((client.calls[0]?.params as Record<string, unknown>)).not.toHaveProperty('session_id');
+    expect(JSON.parse(capture.text())).toMatchObject({
+      session_id: 'daemon-s1',
+      browser_instance_id: 'browser-1',
+    });
+  });
+
+  it('rejects a caller-chosen session id on local session start', async () => {
+    const client = new FakeClient();
+    const program = buildBskCli({ client });
+
+    await expect(
+      parse(program, ['--transport', 'local', '--session', 'mine', 'session', 'start']),
+    ).rejects.toThrow(/allocates the session id/);
+    expect(client.calls).toEqual([]);
+  });
+
+  it('uses daemon-level session.stop locally', async () => {
+    const client = new FakeClient();
+    client.onCall = async (method) => {
+      expect(method).toBe(METHODS.sessionStop);
+      return { stopped: ['s1'] };
+    };
+    const program = buildBskCli({ client });
+
+    await parse(program, ['--transport', 'local', '--session', 's1', 'session', 'stop']);
+
+    expect(client.calls.map((call) => call.method)).toEqual([METHODS.sessionStop]);
+    expect(client.calls[0]?.params).toEqual({ session_id: 's1', all: false });
+  });
+
+  it('rejects extension-only primitives locally before any RPC', async () => {
+    const client = new FakeClient();
+    const program = buildBskCli({ client });
+
+    await expect(
+      parse(program, ['--transport', 'local', '--session', 's1', 'cookies']),
+    ).rejects.toThrow(/only available with --transport remote/);
+    expect(client.calls).toEqual([]);
+  });
+
+  it('rejects --relay together with local transport before opening a client', async () => {
+    const factory = vi.fn(async () => new FakeClient());
+    const program = buildBskCli({ clientFactory: factory });
+
+    await expect(
+      parse(program, ['--transport', 'local', '--relay', 'wss://relay.example', 'browsers']),
+    ).rejects.toThrow(/only valid with --transport remote/);
+    expect(factory).not.toHaveBeenCalled();
+  });
+
+  it('uploads local files through the daemon transfer methods', async () => {
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'bsk-local-upload-'));
+    const file = path.join(dir, 'note.txt');
+    await fs.promises.writeFile(file, 'hello');
+    const client = new FakeClient();
+    client.onCall = async (method, params) => {
+      if (method === METHODS.transferBegin) return { transfer_id: 'tr-1', chunk_size: 3 };
+      if (method === METHODS.transferChunk) {
+        return { next_offset: (params as { offset: number }).offset + 3 };
+      }
+      if (method === METHODS.transferFinish) return {};
+      if (method === METHODS.toolUpload) return { tab_id: 4, file_names: ['note.txt'] };
+      return {};
+    };
+    const program = buildBskCli({ client });
+
+    await parse(program, [
+      '--transport', 'local', '--session', 's1', 'upload', '#drop', '--file', file,
+    ]);
+
+    expect(client.calls.map((call) => call.method)).toEqual([
+      METHODS.transferBegin,
+      METHODS.transferChunk,
+      METHODS.transferChunk,
+      METHODS.transferFinish,
+      METHODS.toolUpload,
+    ]);
+    expect(client.calls.at(-1)?.params).toMatchObject({
+      session_id: 's1',
+      selector: '#drop',
+      files: [{ transfer_id: 'tr-1', name: 'note.txt' }],
+    });
+    await fs.promises.rm(dir, { recursive: true, force: true });
+  });
+
+  it('downloads local files and writes --out through transfer.read', async () => {
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'bsk-local-download-'));
+    const out = path.join(dir, 'download.bin');
+    const client = new FakeClient();
+    client.onCall = async (method) => {
+      if (method === METHODS.toolDownload) return { transfer_id: 'tr-2' };
+      if (method === METHODS.transferRead) {
+        return {
+          next_offset: 5,
+          eof: true,
+          data_base64: Buffer.from('hello').toString('base64'),
+        };
+      }
+      if (method === METHODS.transferRelease) return { released: true };
+      return {};
+    };
+    const program = buildBskCli({ client });
+
+    await parse(program, [
+      '--transport', 'local', '--session', 's1', 'download', '#link', '--out', out,
+    ]);
+
+    expect(await fs.promises.readFile(out, 'utf8')).toBe('hello');
+    expect(client.calls.map((call) => call.method)).toEqual([
+      METHODS.toolDownload,
+      METHODS.transferRead,
+      METHODS.transferRelease,
+    ]);
+    await fs.promises.rm(dir, { recursive: true, force: true });
   });
 });
 
