@@ -2,13 +2,14 @@
  * bsk protocol method names.
  *
  * Verbatim transcription of every `#[serde(rename = "...")]` value in
- * `BrowserSkill/crates/bsk-protocol/src/method.rs`. The Rust enum has 59
- * variants (the spec's "47" predates the record/transfer additions);
+ * `BrowserSkill/crates/bsk-protocol/src/method.rs`；
  * `methods.test.ts` diffs this table against the Rust source so drift is
  * loud.
  */
 
 export const METHODS = {
+  toolCooperate: 'tool.cooperate',
+  toolVideo: 'tool.video',
   auditRequest: 'audit.request',
   systemHandshake: 'system.handshake',
   systemPing: 'system.ping',
@@ -39,6 +40,7 @@ export const METHODS = {
   toolReload: 'tool.reload',
   toolClick: 'tool.click',
   toolHover: 'tool.hover',
+  toolDrag: 'tool.drag',
   toolWheel: 'tool.wheel',
   toolScrollTo: 'tool.scroll_to',
   toolFocus: 'tool.focus',
@@ -51,6 +53,7 @@ export const METHODS = {
   toolSnapshot: 'tool.snapshot',
   toolObserve: 'tool.observe',
   toolGetHtml: 'tool.get_html',
+  toolExtract: 'tool.extract',
   toolScreenshot: 'tool.screenshot',
   toolScreenshotFullPage: 'tool.screenshot_full_page',
   toolScreenshotRead: 'tool.screenshot_read',
@@ -59,7 +62,13 @@ export const METHODS = {
   toolDebug: 'tool.debug',
   toolNetwork: 'tool.network',
   toolEvaluate: 'tool.evaluate',
+  toolDialogStatus: 'tool.dialog_status',
+  toolDialogAccept: 'tool.dialog_accept',
+  toolDialogDismiss: 'tool.dialog_dismiss',
+  toolOperationAwait: 'tool.operation_await',
+  toolOperationCancel: 'tool.operation_cancel',
   toolWaitForNavigation: 'tool.wait_for_navigation',
+  toolWaitForElement: 'tool.wait_for_element',
   toolWaitMs: 'tool.wait_ms',
   toolRequestHelp: 'tool.request_help',
   toolRecordStart: 'tool.record_start',

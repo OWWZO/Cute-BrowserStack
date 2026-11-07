@@ -32,10 +32,13 @@ describe('methods', () => {
     expect(METHODS.sessionStart).toBe('session.start');
   });
 
-  it('does not invent tool.wait_for_element', () => {
-    expect(isMethod('tool.wait_for_element')).toBe(false);
+  it('includes the 0.4.2 wait and control methods', () => {
+    expect(isMethod('tool.wait_for_element')).toBe(true);
+    expect(METHODS.toolWaitForElement).toBe('tool.wait_for_element');
     expect(METHODS.toolWaitMs).toBe('tool.wait_ms');
     expect(METHODS.toolWaitForNavigation).toBe('tool.wait_for_navigation');
+    expect(METHODS.toolCooperate).toBe('tool.cooperate');
+    expect(METHODS.toolVideo).toBe('tool.video');
   });
 
   it('recognises known methods and rejects others', () => {

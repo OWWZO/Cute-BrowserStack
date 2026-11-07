@@ -29,6 +29,7 @@ export const METHOD_EFFECT: Record<UpstreamMethod, MethodEffect> = {
   'tool.navigate_forward': 'BrowserMutation',
   'tool.reload': 'BrowserMutation',
   'tool.click': 'BrowserMutation',
+  'tool.drag': 'BrowserMutation',
   'tool.wheel': 'BrowserMutation',
   'tool.scroll_to': 'BrowserMutation',
   'tool.focus': 'BrowserMutation',
@@ -42,6 +43,7 @@ export const METHOD_EFFECT: Record<UpstreamMethod, MethodEffect> = {
   'tool.evaluate': 'BrowserMutation',
   // May navigate via optional `url` and changes Agent Window chrome.
   'tool.record_start': 'BrowserMutation',
+  'tool.dialog_accept': 'BrowserMutation',
 
   // ── TransientInput: real page input, no committed state ──────────────────
   'tool.hover': 'TransientInput',
@@ -52,17 +54,23 @@ export const METHOD_EFFECT: Record<UpstreamMethod, MethodEffect> = {
   'tool.tab_list': 'PassiveRead',
   'tool.snapshot': 'PassiveRead',
   'tool.get_html': 'PassiveRead',
+  'tool.extract': 'PassiveRead',
   'tool.screenshot': 'PassiveRead',
   'tool.screenshot_read': 'PassiveRead',
   'tool.console': 'PassiveRead',
   'tool.network': 'PassiveRead',
   'tool.wait_for_navigation': 'PassiveRead',
+  'tool.wait_for_element': 'PassiveRead',
   'tool.wait_ms': 'PassiveRead',
   'tool.request_help': 'PassiveRead',
   'tool.record_stop': 'PassiveRead',
   'tool.record_await': 'PassiveRead',
+  'tool.dialog_status': 'PassiveRead',
+  'tool.operation_await': 'PassiveRead',
 
   // ── ControlPlane: never gated (teardown after interrupt must work) ───────
+  'tool.cooperate': 'ControlPlane',
+  'tool.video': 'ControlPlane',
   'session.start': 'ControlPlane',
   'session.start_tracked': 'ControlPlane',
   'session.request': 'ControlPlane',
@@ -83,6 +91,8 @@ export const METHOD_EFFECT: Record<UpstreamMethod, MethodEffect> = {
   'transfer.read': 'ControlPlane',
   'transfer.release': 'ControlPlane',
   'tool.screenshot_release': 'ControlPlane',
+  'tool.dialog_dismiss': 'ControlPlane',
+  'tool.operation_cancel': 'ControlPlane',
   'cancel': 'ControlPlane',
 };
 
@@ -107,7 +117,7 @@ export const EXTENSION_METHOD_EFFECT: Record<ExtensionMethod, MethodEffect> = {
 
 const ALL_EFFECTS: Record<Method, MethodEffect> = { ...METHOD_EFFECT, ...EXTENSION_METHOD_EFFECT };
 
-/** Debug writes that the daemon gates even though the method is ControlPlane. */
+/** Control-plane methods whose selected actions gate like browser mutations. */
 const DEBUG_GATED_ACTIONS: ReadonlySet<string> = new Set(['rule_add', 'rule_enable', 'replay']);
 
 export function methodEffect(method: Method): MethodEffect {
@@ -130,8 +140,10 @@ export function isMutating(method: Method): boolean {
  */
 export function requiresInterruptGateWithParams(method: Method, params?: unknown): boolean {
   if (requiresInterruptGate(method)) return true;
-  if (method !== 'tool.debug') return false;
   if (typeof params !== 'object' || params === null) return false;
   const action = (params as Record<string, unknown>).action;
-  return typeof action === 'string' && DEBUG_GATED_ACTIONS.has(action);
+  if (method === 'tool.debug') {
+    return typeof action === 'string' && DEBUG_GATED_ACTIONS.has(action);
+  }
+  return method === 'tool.video' && action === 'start';
 }

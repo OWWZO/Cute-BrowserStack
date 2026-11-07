@@ -19,6 +19,22 @@ export type UploadMode = 'input' | 'drop';
 
 export type JavaScriptDialogType = 'alert' | 'confirm' | 'prompt' | 'beforeunload';
 export type JavaScriptDialogHandledAction = 'accepted' | 'dismissed';
+export type ExpectationField = 'text' | 'value' | 'checked' | 'attribute' | 'exists';
+
+export interface ActionExpectation {
+  target: string;
+  field: ExpectationField;
+  equals: string | boolean | null;
+  attribute?: string;
+}
+
+/** Shared evidence merged into guarded action params on the wire. */
+export interface ActionMetadata {
+  context_id?: string;
+  observation_id?: string;
+  depends_on?: string[];
+  expect?: ActionExpectation[];
+}
 
 export interface JavaScriptDialogInfo {
   tab_id: number;
@@ -377,6 +393,10 @@ export type ReloadResult = NavigateBackResult;
 // ── Interaction ─────────────────────────────────────────────────────────────
 
 export interface ClickParams {
+  context_id?: string;
+  observation_id?: string;
+  depends_on?: string[];
+  expect?: ActionExpectation[];
   session_id: string;
   capture_id?: string;
   image_x?: number;
@@ -400,6 +420,10 @@ export interface ClickResult {
 }
 
 export interface HoverParams {
+  context_id?: string;
+  observation_id?: string;
+  depends_on?: string[];
+  expect?: ActionExpectation[];
   session_id: string;
   ref?: string;
   selector?: string;
@@ -419,6 +443,10 @@ export interface HoverResult {
 }
 
 export interface FocusParams {
+  context_id?: string;
+  observation_id?: string;
+  depends_on?: string[];
+  expect?: ActionExpectation[];
   session_id: string;
   ref?: string;
   selector?: string;
@@ -444,6 +472,10 @@ export interface BlurResult {
 }
 
 export interface FillParams {
+  context_id?: string;
+  observation_id?: string;
+  depends_on?: string[];
+  expect?: ActionExpectation[];
   session_id: string;
   value: string;
   ref?: string;
@@ -462,6 +494,10 @@ export interface FillResult {
 }
 
 export interface PressParams {
+  context_id?: string;
+  observation_id?: string;
+  depends_on?: string[];
+  expect?: ActionExpectation[];
   session_id: string;
   key: string;
   modifiers?: KeyModifier[];
@@ -481,6 +517,10 @@ export interface PressResult {
 }
 
 export interface SelectParams {
+  context_id?: string;
+  observation_id?: string;
+  depends_on?: string[];
+  expect?: ActionExpectation[];
   session_id: string;
   values: string[];
   ref?: string;
@@ -502,6 +542,10 @@ export interface SelectResult {
 // ── Scroll / wheel ──────────────────────────────────────────────────────────
 
 export interface ScrollToParams {
+  context_id?: string;
+  observation_id?: string;
+  depends_on?: string[];
+  expect?: ActionExpectation[];
   session_id: string;
   ref?: string;
   selector?: string;
@@ -521,6 +565,10 @@ export interface ScrollToResult {
 }
 
 export interface WheelParams {
+  context_id?: string;
+  observation_id?: string;
+  depends_on?: string[];
+  expect?: ActionExpectation[];
   session_id: string;
   ref?: string;
   selector?: string;
@@ -582,6 +630,10 @@ export interface HoverProbeReport {
 }
 
 export interface ObserveParams {
+  context_id?: string;
+  observation_id?: string;
+  depends_on?: string[];
+  expect?: ActionExpectation[];
   cursor?: string;
   session_id: string;
   tab_id?: number;
@@ -620,6 +672,10 @@ export interface GetHtmlResult {
 // ── Evaluate ────────────────────────────────────────────────────────────────
 
 export interface EvaluateParams {
+  context_id?: string;
+  observation_id?: string;
+  depends_on?: string[];
+  expect?: ActionExpectation[];
   session_id: string;
   expression: string;
   tab_id?: number;
@@ -733,6 +789,273 @@ export interface WaitMsParams {
 export interface WaitMsResult {
   waited_ms: number;
 }
+
+export type ElementState = 'visible' | 'hidden' | 'attached' | 'detached';
+
+export interface WaitForElementParams {
+  session_id: string;
+  ref?: string;
+  selector?: string;
+  state: ElementState;
+  tab_id?: number;
+  timeout_ms?: number;
+  poll_ms?: number;
+}
+
+export interface WaitForElementResult {
+  tab_id: number;
+  used_ref?: string;
+  used_selector?: string;
+  satisfied: boolean;
+  attached: boolean | null;
+  visible: boolean | null;
+  elapsed_ms: number;
+  dialogs?: JavaScriptDialogInfo[];
+}
+
+export interface DragPoint {
+  x: number;
+  y: number;
+}
+
+export interface DragTarget {
+  ref?: string;
+  selector?: string;
+  offset?: DragPoint;
+}
+
+export type DragMode = 'press-move-release' | 'click-move-click';
+
+export interface DragParams extends ActionMetadata {
+  session_id: string;
+  tab_id?: number;
+  source: DragTarget;
+  mode?: DragMode;
+  target?: DragTarget;
+  delta?: DragPoint;
+  button?: MouseButton;
+  modifiers?: KeyModifier[];
+  hold_ms?: number;
+  duration_ms?: number;
+  timeout_ms?: number;
+}
+
+export interface DragResult {
+  tab_id: number;
+  source: DragPoint;
+  target: DragPoint;
+  dialogs?: JavaScriptDialogInfo[];
+}
+
+export type ExtractAction = 'discover' | 'table' | 'list';
+export type ExtractRead = 'text' | 'href' | 'attribute';
+
+export interface ExtractField {
+  key: string;
+  name?: string;
+  selector: string;
+  read: ExtractRead;
+  attribute?: string;
+}
+
+export interface ExtractParams {
+  session_id: string;
+  action: ExtractAction;
+  tab_id?: number;
+  selector?: string;
+  ref?: string;
+  target_id?: string;
+  item_selector?: string;
+  fields?: ExtractField[];
+  max_rows?: number;
+  max_columns?: number;
+  max_bytes?: number;
+  timeout_ms?: number;
+}
+
+export interface ExtractColumn {
+  key: string;
+  name: string;
+  header_path: string[];
+  name_source: 'header' | 'generated' | 'field';
+}
+
+export interface ExtractSource {
+  page_url: string;
+  frame_url: string;
+  frame_id: string;
+  title: string;
+  captured_at: string;
+  selector?: string;
+  target_id?: string;
+}
+
+export interface ExtractRowSource {
+  row: number;
+  source_row: number;
+  row_kind: 'data' | 'footer';
+  locator: string;
+}
+
+export interface ExtractSpan {
+  row: number;
+  column: string;
+  row_span: number;
+  column_span: number;
+}
+
+export interface ExtractCoverage {
+  scope: 'loaded_dom';
+  rows_returned: number;
+  truncated: boolean;
+  dataset_complete: 'unknown' | 'incomplete';
+  stop_reason?: string;
+  declared_rows?: number;
+  declared_columns?: number;
+}
+
+export interface ExtractTarget {
+  target_id: string;
+  kind: 'table' | 'list';
+  name: string;
+  frame_url: string;
+  frame_id: string;
+  columns: string[];
+}
+
+export interface ExtractResult {
+  schema_version: number;
+  kind: ExtractAction;
+  tab_id: number;
+  source: ExtractSource;
+  columns: ExtractColumn[];
+  rows: Array<Record<string, string | null>>;
+  row_sources: ExtractRowSource[];
+  spans: ExtractSpan[];
+  coverage: ExtractCoverage;
+  warnings: string[];
+  targets?: ExtractTarget[];
+}
+
+export interface PendingJavaScriptDialog {
+  id: string;
+  tab_id: number;
+  type: JavaScriptDialogType;
+  message: string;
+  url?: string;
+  default_prompt?: string;
+  sequence: number;
+  decision_deadline: number;
+}
+
+export interface DialogStatusParams {
+  session_id: string;
+  tab_id?: number;
+}
+
+export interface DialogStatusResult {
+  dialogs: PendingJavaScriptDialog[];
+}
+
+export interface DialogHandleParams {
+  session_id: string;
+  dialog_id: string;
+  text?: string;
+}
+
+export interface OperationParams {
+  session_id: string;
+  operation_id: string;
+  wait_ms?: number;
+}
+
+export type ControlPolicy = 'auto' | 'strict' | 'target';
+export type CooperateAction = 'enable' | 'status' | 'sync' | 'wait';
+
+export interface CooperateParams {
+  control_policy?: ControlPolicy;
+  session_id: string;
+  action: CooperateAction;
+  tab_id?: number;
+  timeout_ms?: number;
+  max_tokens?: number;
+}
+
+export interface CooperateObservation {
+  text: string;
+  observation_id: string;
+  ref_count: number;
+  truncated: boolean;
+  next_cursor?: string;
+}
+
+export interface CooperateResult {
+  context_id?: string;
+  observation_id?: string;
+  control_policy?: ControlPolicy | null;
+  state?: Record<string, unknown>;
+  observation?: CooperateObservation;
+  ready?: boolean;
+  tab_id?: number;
+  [key: string]: unknown;
+}
+
+export type VideoQuality = 'standard' | 'clear';
+export type VideoState = 'starting' | 'recording' | 'finalizing' | 'ready' | 'failed';
+export type VideoCompleteness = 'complete' | 'partial';
+
+export interface VideoRecording {
+  recording_id: string;
+  session_id: string;
+  tab_id: number;
+  title: string;
+  state: VideoState;
+  quality: VideoQuality;
+  created_at: number;
+  expires_at: number;
+  started_at?: number;
+  max_duration_ms: number;
+  duration_ms: number;
+  byte_size: number;
+  width: number;
+  height: number;
+  frames: number;
+  dropped_frames: number;
+  stop_reason?: string;
+  completeness?: VideoCompleteness;
+  error?: string;
+  exported: boolean;
+}
+
+export interface VideoGrant {
+  recording: VideoRecording;
+  capability: string;
+}
+
+export interface VideoReadResult {
+  recording_id: string;
+  offset: number;
+  byte_size: number;
+  next_offset: number;
+  data_base64: string;
+}
+
+export type VideoParams =
+  | {
+    action: 'start';
+    session_id: string;
+    tab_id?: number;
+    max_duration_ms: number;
+    quality: VideoQuality;
+    request_id: string;
+  }
+  | { action: 'capabilities'; browser?: string; session_id?: string }
+  | { action: 'list'; browser?: string }
+  | { action: 'status'; browser: string; recording_id: string; capability: string }
+  | { action: 'stop'; browser: string; recording_id: string; capability: string }
+  | { action: 'read'; browser: string; recording_id: string; capability: string; offset: number }
+  | { action: 'discard'; browser: string; recording_id: string; capability: string }
+  | { action: 'exported'; browser: string; recording_id: string; capability: string };
 
 // ── Console / network ───────────────────────────────────────────────────────
 
