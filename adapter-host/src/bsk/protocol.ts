@@ -152,9 +152,17 @@ export interface InteractionPolicy {
   request_help: RequestHelpPolicy;
 }
 
+export interface ControllerInfo {
+  name: string;
+  project?: string;
+  color?: string;
+}
+
 /** Wire method is `tool.session_start` (NOT `session.start`). */
 export interface ToolSessionStartParams {
   session_id: string;
+  controller?: ControllerInfo;
+  incognito?: boolean;
   browser_instance_id?: string;
   width?: number;
   height?: number;
@@ -185,6 +193,8 @@ export interface ToolSessionStopResult {
 export interface SessionStartParams {
   request_id?: string;
   task_name?: string;
+  controller?: ControllerInfo;
+  incognito?: boolean;
   browser_instance_id?: string;
   width?: number;
   height?: number;

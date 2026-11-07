@@ -12,8 +12,9 @@
 import { BskUsageError } from '../errors.js';
 import { METHODS } from '../methods.js';
 import type {
-  SessionListResult,
+  ControllerInfo,
   SessionStartParams,
+  SessionListResult,
   SessionStopParams,
   SessionStopResult,
   ToolSessionStartParams,
@@ -37,6 +38,45 @@ export const MAX_WINDOW_DIMENSION = 7680;
 const SESSION_START_TIMEOUT_MS = 45_000;
 const SESSION_STOP_TIMEOUT_MS = 60 * 60 * 1000;
 
+function codePointLength(value: string): number {
+  return [...value].length;
+}
+
+function validateDisplayLabel(value: string, max: number, label: string): void {
+  if (
+    value.trim().length === 0
+    || codePointLength(value) > max
+    || [...value].some((character) => /\p{Cc}/u.test(character))
+  ) {
+    throw new BskUsageError(
+      `${label} must contain 1..=${max} characters without control characters`,
+    );
+  }
+}
+
+function controllerOf(args: SessionStartArgs): ControllerInfo | undefined {
+  if (args.project !== undefined && args.agentName === undefined) {
+    throw new BskUsageError('--project requires --agent-name');
+  }
+  if (args.controllerColor !== undefined && args.agentName === undefined) {
+    throw new BskUsageError('--controller-color requires --agent-name');
+  }
+  if (args.agentName === undefined) return undefined;
+  validateDisplayLabel(args.agentName, 80, '--agent-name');
+  if (args.project !== undefined) validateDisplayLabel(args.project, 120, '--project');
+  if (
+    args.controllerColor !== undefined
+    && !/^#[0-9a-fA-F]{6}$/.test(args.controllerColor)
+  ) {
+    throw new BskUsageError('--controller-color must be #RRGGBB');
+  }
+  return {
+    name: args.agentName,
+    ...(args.project === undefined ? {} : { project: args.project }),
+    ...(args.controllerColor === undefined ? {} : { color: args.controllerColor }),
+  };
+}
+
 function validateDimension(value: number, label: string): void {
   if (!Number.isInteger(value) || value < MIN_WINDOW_DIMENSION || value > MAX_WINDOW_DIMENSION) {
     throw new BskUsageError(
@@ -55,8 +95,11 @@ export async function sessionStart(
   }
   if (args.width !== undefined) validateDimension(args.width, 'window width');
   if (args.height !== undefined) validateDimension(args.height, 'window height');
+  const controller = controllerOf(args);
   const params: ToolSessionStartParams = {
     session_id: args.sessionId,
+    ...(controller === undefined ? {} : { controller }),
+    ...(args.incognito ? { incognito: true } : {}),
     ...(args.browserInstanceId === undefined
       ? {}
       : { browser_instance_id: args.browserInstanceId }),
@@ -114,7 +157,12 @@ export async function sessionStartDaemon(
   client: BskCaller,
   args: SessionStartArgs,
 ): Promise<DaemonSessionStartResult> {
+  const controller = controllerOf(args);
   const params: SessionStartParams = {
+    ...(controller === undefined ? {} : { controller }),
+    ...(args.incognito ? { incognito: true } : {}),
+    ...(args.requestId === undefined ? {} : { request_id: args.requestId }),
+    ...(args.taskName === undefined ? {} : { task_name: args.taskName }),
     ...(args.browserInstanceId === undefined
       ? {}
       : { browser_instance_id: args.browserInstanceId }),
@@ -123,6 +171,35 @@ export async function sessionStartDaemon(
     ...(args.focused === undefined ? {} : { focused: args.focused }),
   };
   return client.call<DaemonSessionStartResult>(METHODS.sessionStart, params, {
+    timeoutMs: SESSION_START_TIMEOUT_MS,
+  });
+}
+
+/** Recoverable daemon start request (`session.start_tracked`). */
+export async function sessionStartTracked(
+  client: BskCaller,
+  args: SessionStartArgs,
+): Promise<DaemonSessionStartResult> {
+  const controller = controllerOf(args);
+  if (args.requestId === undefined || args.requestId.trim().length === 0) {
+    throw new BskUsageError('tracked session start requires --request-id');
+  }
+  if (args.taskName !== undefined && args.taskName.trim().length === 0) {
+    throw new BskUsageError('--name must not be empty');
+  }
+  const params: SessionStartParams = {
+    request_id: args.requestId,
+    ...(args.taskName === undefined ? {} : { task_name: args.taskName }),
+    ...(controller === undefined ? {} : { controller }),
+    ...(args.incognito ? { incognito: true } : {}),
+    ...(args.browserInstanceId === undefined
+      ? {}
+      : { browser_instance_id: args.browserInstanceId }),
+    ...(args.width === undefined ? {} : { width: args.width }),
+    ...(args.height === undefined ? {} : { height: args.height }),
+    ...(args.focused === undefined ? {} : { focused: args.focused }),
+  };
+  return client.call<DaemonSessionStartResult>(METHODS.sessionStartTracked, params, {
     timeoutMs: SESSION_START_TIMEOUT_MS,
   });
 }

@@ -145,6 +145,7 @@ describe('buildBskCli', () => {
     );
     expect(findCommand(program, 'session').commands.map((command) => command.name()).sort()).toEqual([
       'list',
+      'request',
       'start',
       'stop',
     ]);

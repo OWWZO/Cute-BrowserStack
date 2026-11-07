@@ -106,6 +106,8 @@ type CommandLayer = Pick<
   | 'requestHelp'
   | 'sessionStart'
   | 'sessionStartDaemon'
+  | 'sessionStartTracked'
+  | 'sessionRequest'
   | 'sessionStop'
   | 'sessionStopDaemon'
   | 'sessionStopAll'
@@ -1718,8 +1720,15 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
   const session = program.command('session').description('manage browser sessions');
   const sessionStart = session.command('start').description('start a session');
   sessionStart
+    .option('--agent-name <name>', 'controller name shown in the browser overlay')
+    .option('--project <name>', 'project label shown alongside the controller')
+    .option('--controller-color <#RRGGBB>', 'controller marker color')
+    .option('--incognito', 'open an incognito Agent Window when supported')
+    .option('--request-id <token>', 'recoverable start request token')
+    .option('--name <task-name>', 'task label for recoverable start history')
     .option('--width <n>', 'agent window width', (value: string) => parseInteger(value, '--width'))
     .option('--height <n>', 'agent window height', (value: string) => parseInteger(value, '--height'))
+    .option('--focus', 'bring the Agent Window to the foreground')
     .option('--no-focus', 'open the agent window in the background');
   addAction(runtime, sessionStart, 'session start', async (_positional, local, client, root, command) => {
     // 走扩展层的方法（tool.session_start），不是 daemon 层的 session.start：
@@ -1729,16 +1738,30 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
     // - agent 显式传 `--session <id>`：复用它（重复 start 幂等，见下面的 catch）。
     // - 否则（包括只有 Java 注入的默认值）：**生成新 id**，开一个新会话。
     //   这样 agent 能主动开多个会话，而不是永远挤在注入的那一个里。
+    const requestId = typeof local.requestId === 'string' ? local.requestId : undefined;
+    const taskName = typeof local.name === 'string' ? local.name : undefined;
+    if (taskName !== undefined && requestId === undefined) {
+      throw new BskUsageError('--name requires --request-id');
+    }
     const explicitSession = root.sessionSource === 'cli' ? root.session?.trim() : undefined;
     const sessionId = explicitSession || generateSessionId();
+    const focusSource = command.getOptionValueSource('focus');
     const params = {
       sessionId,
+      agentName: typeof local.agentName === 'string' ? local.agentName : undefined,
+      project: typeof local.project === 'string' ? local.project : undefined,
+      controllerColor: typeof local.controllerColor === 'string' ? local.controllerColor : undefined,
+      incognito: local.incognito === true,
+      requestId,
+      taskName,
       browserInstanceId: root.browser,
       width: typeof local.width === 'number' ? local.width : undefined,
       height: typeof local.height === 'number' ? local.height : undefined,
-      // `--no-focus` defaults to `focused: true`; only forward an explicit flag.
-      focused: command.getOptionValueSource('focus') === 'cli' ? local.focus === true : undefined,
+      focused: focusSource === 'cli' ? local.focus === true : undefined,
     };
+    if (requestId !== undefined) {
+      return runtime.command('sessionStartTracked')(client, params);
+    }
     let result: unknown;
     try {
       result = await runtime.command('sessionStart')(client, params);
@@ -1775,6 +1798,29 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
   addAction(runtime, sessionList, 'session list', (_positional, _local, client) =>
     runtime.command('sessionList')(client),
   );
+
+  const sessionRequest = session
+    .command('request <request-id>')
+    .description('inspect, prepare, claim, or cancel a recoverable start request')
+    .option('--prepare', 'prepare the requested session')
+    .option('--claim', 'claim a prepared session')
+    .option('--cancel', 'cancel the request');
+  addAction(runtime, sessionRequest, 'session request', (positional, local, client) => {
+    const selected = [local.prepare, local.claim, local.cancel].filter((value) => value === true);
+    if (selected.length > 1) {
+      throw new BskUsageError('--prepare, --claim, and --cancel are mutually exclusive');
+    }
+    return runtime.command('sessionRequest')(client, {
+      requestId: asString(positional[0], 'request id'),
+      action: local.prepare === true
+        ? 'prepare'
+        : local.claim === true
+          ? 'claim'
+          : local.cancel === true
+            ? 'cancel'
+            : 'status',
+    });
+  });
 
   // ── Tabs ──────────────────────────────────────────────────────────────────
   const tab = program.command('tab').description('manage session tabs');

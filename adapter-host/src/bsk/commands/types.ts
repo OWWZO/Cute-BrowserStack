@@ -18,6 +18,7 @@ import type {
   ExtractAction,
   ExtractField,
   ControlPolicy,
+  ControllerInfo,
   CooperateAction,
   KeyModifier,
   MouseButton,
@@ -335,6 +336,12 @@ export interface CdpArgs extends SessionScopedArgs {
 
 export interface SessionStartArgs {
   sessionId: string;
+  agentName?: string;
+  project?: string;
+  controllerColor?: string;
+  incognito?: boolean;
+  requestId?: string;
+  taskName?: string;
   browserInstanceId?: string;
   width?: number;
   height?: number;
