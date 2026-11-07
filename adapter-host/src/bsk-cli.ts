@@ -20,9 +20,21 @@ import {
 import * as commandLayer from './bsk/commands/index.js';
 import { validateScreenshotChunk } from './bsk/commands/screenshot.js';
 import type { BskCaller } from './bsk/commands/types.js';
-import { parseDurationMs, parsePositiveInt, parseTimeoutMs } from './bsk/commands/args.js';
+import {
+  parseDurationMs,
+  parseExpectations,
+  parsePositiveInt,
+  parseTimeoutMs,
+  withActionMetadata,
+} from './bsk/commands/args.js';
 import { BskRpcError, BskUsageError, classifyFailure } from './bsk/errors.js';
-import type { MouseButton, ScreenshotScope, TabScope, WaitUntil } from './bsk/protocol.js';
+import type {
+  ActionExpectation,
+  MouseButton,
+  ScreenshotScope,
+  TabScope,
+  WaitUntil,
+} from './bsk/protocol.js';
 
 /** A stream-like sink used by the CLI and by unit tests. */
 export interface BskCliOutput {
@@ -106,6 +118,10 @@ interface RootOptions {
   /** {@code --session} 是命令行显式给的（cli）还是环境变量注入的（env）。 */
   sessionSource?: 'cli' | 'env';
   tabId?: number;
+  context?: string;
+  observation?: string;
+  dependsOn?: string[];
+  expect?: ActionExpectation[];
   json?: boolean;
 }
 
@@ -219,6 +235,10 @@ function readRootOptions(command: Command): RootOptions {
     // 才复用同一个 id，后者应当新建会话（agent 要能开多个）。
     sessionSource: root.getOptionValueSource('session') === 'cli' ? 'cli' : 'env',
     tabId: typeof values.tabId === 'number' ? values.tabId : undefined,
+    context: typeof values.context === 'string' ? values.context : undefined,
+    observation: typeof values.observation === 'string' ? values.observation : undefined,
+    dependsOn: Array.isArray(values.dependsOn) ? values.dependsOn as string[] : undefined,
+    expect: Array.isArray(values.expect) ? values.expect as ActionExpectation[] : undefined,
     json: values.json === true,
   };
 }
@@ -247,6 +267,10 @@ const ROOT_OPTION_ARITY: Record<string, number> = {
   '--session': 1,
   '--browser': 1,
   '--tab-id': 1,
+  '--context': 1,
+  '--observation': 1,
+  '--expect': 1,
+  '--depends-on': 1,
   '--relay': 1,
   '--json': 0,
 };
@@ -591,10 +615,20 @@ class BskCliRuntime {
     return this.clientPromise;
   }
 
-  private abortableCaller(client: BskCliClient, signal: AbortSignal): BskCaller {
+  private abortableCaller(
+    client: BskCliClient,
+    signal: AbortSignal,
+    root: RootOptions,
+  ): BskCaller {
+    const actionMetadata = {
+      contextId: root.context,
+      observationId: root.observation,
+      dependsOn: root.dependsOn,
+      expect: root.expect,
+    };
     return {
       call: <T = unknown>(method: Parameters<BskCaller['call']>[0], params?: unknown, options?: BskCallOptions) =>
-        client.call<T>(method, params, { ...options, signal }),
+        client.call<T>(method, withActionMetadata(params, actionMetadata), { ...options, signal }),
       cancel: (rpcId: string) => client.cancel(rpcId),
     };
   }
@@ -645,7 +679,7 @@ class BskCliRuntime {
       if (controller.signal.aborted) {
         throw new BskRpcError({ code: 'cancelled', message: 'interrupted by SIGINT' });
       }
-      const caller = this.abortableCaller(client, controller.signal);
+      const caller = this.abortableCaller(client, controller.signal, root);
       const result = await this.runWithSessionRecovery(handler, caller, root, controller.signal);
       if (controller.signal.aborted) {
         throw new BskRpcError({ code: 'cancelled', message: 'interrupted by SIGINT' });
@@ -760,6 +794,19 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
     )
     .option('--tab-id <n>', 'tab id used by tab-scoped commands', (value: string) =>
       parseInteger(value, '--tab-id'),
+    )
+    .option('--context <id>', 'control context returned by cooperate sync')
+    .option('--observation <id>', 'explicit observation id for visual or untargeted actions')
+    .option(
+      '--expect <json>',
+      'JSON array of facts checked before an action',
+      (value: string) => parseExpectations(value),
+    )
+    .option(
+      '--depends-on <id>',
+      'observed decision-region dependency (repeatable; requires --context)',
+      collect,
+      [],
     )
     .option('--json', 'emit the command result as JSON')
     .configureOutput({

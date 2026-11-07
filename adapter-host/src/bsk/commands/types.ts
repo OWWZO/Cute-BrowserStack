@@ -12,6 +12,7 @@
 import type { BskCallOptions } from '../client.js';
 import type { Method } from '../methods.js';
 import type {
+  ActionExpectation,
   KeyModifier,
   MouseButton,
   ScreenshotScope,
@@ -19,6 +20,14 @@ import type {
   UploadMode,
   WaitUntil,
 } from '../protocol.js';
+
+/** Explicit action evidence supplied by the global CLI flags. */
+export interface ActionMetadataArgs {
+  contextId?: string;
+  observationId?: string;
+  dependsOn?: string[];
+  expect?: ActionExpectation[];
+}
 
 /**
  * Minimal client surface the command layer depends on. `BskClient` satisfies

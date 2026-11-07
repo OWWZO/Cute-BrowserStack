@@ -354,9 +354,23 @@ describe('buildBskCli', () => {
 
 describe('bsk session handling', () => {
   it('hoists root options that the model wrote after the subcommand', () => {
-    expect(hoistRootOptions(['click', '@e3', '--session', 's1', '--json'])).toEqual([
+    expect(hoistRootOptions([
+      'click',
+      '@e3',
       '--session',
       's1',
+      '--context',
+      'ctx',
+      '--depends-on',
+      '@e2',
+      '--json',
+    ])).toEqual([
+      '--session',
+      's1',
+      '--context',
+      'ctx',
+      '--depends-on',
+      '@e2',
       '--json',
       'click',
       '@e3',
@@ -381,6 +395,52 @@ describe('bsk session handling', () => {
     const call = client.calls.at(-1);
     expect(call?.method).toBe('tool.click');
     expect((call?.params as { session_id?: string }).session_id).toBe('s1');
+  });
+
+  it('injects global action evidence into wire params before the RPC', async () => {
+    const client = new FakeClient();
+    const program = buildBskCli({ client });
+
+    await parse(program, [
+      '--session',
+      's1',
+      '--context',
+      'ctx-1',
+      '--observation',
+      'obs-1',
+      '--depends-on',
+      '@e2',
+      '--depends-on',
+      '@e5',
+      '--expect',
+      '[{"target":"#ready","field":"exists","equals":true}]',
+      'click',
+      '@e1',
+    ]);
+
+    expect(client.calls.at(-1)?.params).toMatchObject({
+      session_id: 's1',
+      ref: '@e1',
+      context_id: 'ctx-1',
+      observation_id: 'obs-1',
+      depends_on: ['@e2', '@e5'],
+      expect: [{ target: '#ready', field: 'exists', equals: true }],
+    });
+  });
+
+  it('rejects invalid --expect before opening the relay', async () => {
+    const factory = vi.fn(async () => new FakeClient());
+    const program = buildBskCli({ clientFactory: factory });
+
+    await expect(parse(program, [
+      '--expect',
+      '{}',
+      '--session',
+      's1',
+      'click',
+      '@e1',
+    ])).rejects.toThrow(/must be a JSON array/);
+    expect(factory).not.toHaveBeenCalled();
   });
 
   it('does not recover from unrelated failures', async () => {

@@ -5,12 +5,14 @@ import {
   looksLikeRef,
   parseCompletionCriteria,
   parseDurationMs,
+  parseExpectations,
   parseModifiers,
   parseTimeoutMs,
   resolveModifiers,
   splitOptionalTarget,
   splitTarget,
   validateWheelDeltas,
+  withActionMetadata,
 } from './args.js';
 
 describe('looksLikeRef', () => {
@@ -134,5 +136,70 @@ describe('parseCompletionCriteria', () => {
     expect(() => parseCompletionCriteria('{')).toThrow(/invalid --completion-criteria JSON/);
     expect(() => parseCompletionCriteria('[]')).toThrow(/must be a JSON object/);
     expect(() => parseCompletionCriteria('null')).toThrow(/must be a JSON object/);
+  });
+});
+
+describe('action metadata', () => {
+  it('parses literal expectations and preserves exact values', () => {
+    expect(parseExpectations(JSON.stringify([
+      { target: '@e1', field: 'text', equals: '  $10 [sale]  ' },
+      { target: '#city', field: 'value', equals: '北京' },
+      { target: '@e2', field: 'checked', equals: true },
+      { target: '#banner', field: 'exists', equals: false },
+      { target: '@e3', field: 'attribute', attribute: 'data-id', equals: null },
+    ]))).toEqual([
+      { target: '@e1', field: 'text', equals: '  $10 [sale]  ' },
+      { target: '#city', field: 'value', equals: '北京' },
+      { target: '@e2', field: 'checked', equals: true },
+      { target: '#banner', field: 'exists', equals: false },
+      { target: '@e3', field: 'attribute', attribute: 'data-id', equals: null },
+    ]);
+  });
+
+  it('rejects malformed, oversized, unknown, and mistyped expectations', () => {
+    for (const value of [
+      '{}',
+      'null',
+      '[1]',
+      JSON.stringify([{ target: '@e1', field: 'text', equals: 'x', extra: true }]),
+      JSON.stringify([{ target: '@e1', field: 'text', equals: true }]),
+      JSON.stringify([{ target: '@e1', field: 'attribute', equals: 'x' }]),
+      JSON.stringify([{ target: ' ', field: 'text', equals: 'x' }]),
+      JSON.stringify(Array.from({ length: 17 }, () => ({
+        target: '@e1',
+        field: 'exists',
+        equals: true,
+      }))),
+    ]) {
+      expect(() => parseExpectations(value)).toThrow(BskUsageError);
+    }
+  });
+
+  it('merges metadata without mutating params and only sends dependencies with a context', () => {
+    const params = { session_id: 's1', ref: '@e1' };
+    expect(withActionMetadata(params, {
+      contextId: 'ctx',
+      observationId: 'obs',
+      dependsOn: ['@e2'],
+      expect: [{ target: '#ready', field: 'exists', equals: true }],
+    })).toEqual({
+      session_id: 's1',
+      ref: '@e1',
+      context_id: 'ctx',
+      observation_id: 'obs',
+      depends_on: ['@e2'],
+      expect: [{ target: '#ready', field: 'exists', equals: true }],
+    });
+    expect(params).toEqual({ session_id: 's1', ref: '@e1' });
+    expect(withActionMetadata({ session_id: 's1' }, { dependsOn: ['@e2'] })).toEqual({
+      session_id: 's1',
+    });
+  });
+
+  it('rejects conflicting observation ids before dispatch', () => {
+    expect(() => withActionMetadata(
+      { session_id: 's1', observation_id: 'old' },
+      { observationId: 'new' },
+    )).toThrow(/conflicts/);
   });
 });

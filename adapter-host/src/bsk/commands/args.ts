@@ -8,7 +8,8 @@
  */
 
 import { BskUsageError } from '../errors.js';
-import type { KeyModifier } from '../protocol.js';
+import type { ActionExpectation, ExpectationField, KeyModifier } from '../protocol.js';
+import type { ActionMetadataArgs } from './types.js';
 
 /** `@e3` or `e3` (decimal) → snapshot ref; anything else → CSS selector. */
 export function looksLikeRef(target: string): boolean {
@@ -208,4 +209,118 @@ export function parseCompletionCriteria(
       `invalid --completion-criteria JSON: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+}
+
+const EXPECTATION_FIELDS: readonly ExpectationField[] = [
+  'text',
+  'value',
+  'checked',
+  'attribute',
+  'exists',
+];
+
+function codePointLength(value: string): number {
+  return [...value].length;
+}
+
+/**
+ * Parse and validate the global `--expect` JSON. Validation happens in the
+ * CLI layer before any relay connection is opened.
+ */
+export function parseExpectations(input: string | unknown): ActionExpectation[] {
+  let parsed: unknown = input;
+  if (typeof input === 'string') {
+    try {
+      parsed = JSON.parse(input);
+    } catch (error) {
+      throw new BskUsageError(
+        `invalid --expect JSON: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  if (!Array.isArray(parsed)) {
+    throw new BskUsageError('--expect must be a JSON array');
+  }
+  if (parsed.length > 16) {
+    throw new BskUsageError('--expect supports at most 16 conditions');
+  }
+  return parsed.map((raw, index) => validateExpectation(raw, index));
+}
+
+function validateExpectation(raw: unknown, index: number): ActionExpectation {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new BskUsageError(`--expect[${index}] must be an object`);
+  }
+  const record = raw as Record<string, unknown>;
+  const allowed = new Set(['target', 'field', 'equals', 'attribute']);
+  for (const key of Object.keys(record)) {
+    if (!allowed.has(key)) {
+      throw new BskUsageError(`--expect[${index}] has unknown field '${key}'`);
+    }
+  }
+  const target = record.target;
+  if (typeof target !== 'string' || target.trim().length === 0 || codePointLength(target) > 1024) {
+    throw new BskUsageError(`--expect[${index}].target must contain 1..=1024 characters`);
+  }
+  const field = record.field;
+  if (typeof field !== 'string' || !EXPECTATION_FIELDS.includes(field as ExpectationField)) {
+    throw new BskUsageError(
+      `--expect[${index}].field must be text, value, checked, attribute, or exists`,
+    );
+  }
+  const equals = record.equals;
+  const typedField = field as ExpectationField;
+  const validEquals =
+    ((typedField === 'text' || typedField === 'value') && typeof equals === 'string')
+    || ((typedField === 'checked' || typedField === 'exists') && typeof equals === 'boolean')
+    || (typedField === 'attribute' && (typeof equals === 'string' || equals === null));
+  if (!validEquals) {
+    throw new BskUsageError(`--expect[${index}].equals has the wrong type for field '${typedField}'`);
+  }
+  const attribute = record.attribute;
+  if (typedField === 'attribute') {
+    if (
+      typeof attribute !== 'string'
+      || attribute.trim().length === 0
+      || codePointLength(attribute) > 256
+    ) {
+      throw new BskUsageError(
+        `--expect[${index}].attribute must contain 1..=256 characters for attribute fields`,
+      );
+    }
+  } else if (attribute !== undefined) {
+    throw new BskUsageError(
+      `--expect[${index}].attribute is only valid with field='attribute'`,
+    );
+  }
+  return {
+    target,
+    field: typedField,
+    equals: equals as string | boolean | null,
+    ...(typeof attribute === 'string' ? { attribute } : {}),
+  };
+}
+
+/**
+ * Merge global action evidence into a wire params object. The input object is
+ * copied so command-layer callers cannot observe a mutation.
+ */
+export function withActionMetadata(params: unknown, args?: ActionMetadataArgs): unknown {
+  if (args === undefined) return params;
+  if (typeof params !== 'object' || params === null || Array.isArray(params)) return params;
+  const result = { ...(params as Record<string, unknown>) };
+  if (args.contextId !== undefined) {
+    result.context_id = args.contextId;
+    if (args.dependsOn !== undefined && args.dependsOn.length > 0) {
+      result.depends_on = [...args.dependsOn];
+    }
+  }
+  if (args.observationId !== undefined) {
+    if (result.observation_id !== undefined && result.observation_id !== args.observationId) {
+      throw new BskUsageError('--observation conflicts with the action observation_id');
+    }
+    result.observation_id = args.observationId;
+  }
+  if (args.expect !== undefined) result.expect = args.expect.map((item) => ({ ...item }));
+  return result;
 }
