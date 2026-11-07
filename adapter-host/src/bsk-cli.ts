@@ -73,6 +73,7 @@ type CommandLayer = Pick<
   | 'dialogDismiss'
   | 'operationAwait'
   | 'operationCancel'
+  | 'cooperate'
   | 'wheel'
   | 'scrollTo'
   | 'focus'
@@ -1580,6 +1581,35 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
     runtime.command('operationCancel')(client, {
       sessionId: requiredSession(root, 'operation cancel'),
       operationId: asString(positional[0], 'operation id'),
+    }),
+  );
+
+  const cooperateCommand = program
+    .command('cooperate <action>')
+    .description('enable, inspect, synchronize, or wait for shared-tab control');
+  cooperateCommand
+    .addOption(
+      new CommanderOption('--policy <policy>', 'auto, strict, or target (sync/enable only)')
+        .choices(['auto', 'strict', 'target']),
+    )
+    .option('--timeout-ms <n>', 'bounded wait in milliseconds (0..25000)', (value: string) =>
+      parseDuration(value),
+    )
+    .option('--max-tokens <n>', 'observation token budget', (value: string) =>
+      parsePositiveInteger(value, '--max-tokens'),
+    );
+  addAction(runtime, cooperateCommand, 'cooperate', (positional, local, client, root) =>
+    runtime.command('cooperate')(client, {
+      sessionId: requiredSession(root, 'cooperate'),
+      tabId: root.tabId,
+      action: asString(positional[0], 'cooperate action') as
+        | 'enable'
+        | 'status'
+        | 'sync'
+        | 'wait',
+      policy: local.policy as 'auto' | 'strict' | 'target' | undefined,
+      timeoutMs: typeof local.timeoutMs === 'number' ? local.timeoutMs : undefined,
+      maxTokens: typeof local.maxTokens === 'number' ? local.maxTokens : undefined,
     }),
   );
 

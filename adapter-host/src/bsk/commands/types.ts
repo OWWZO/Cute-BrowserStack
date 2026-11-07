@@ -17,6 +17,8 @@ import type {
   ElementState,
   ExtractAction,
   ExtractField,
+  ControlPolicy,
+  CooperateAction,
   KeyModifier,
   MouseButton,
   ScreenshotScope,
@@ -249,6 +251,13 @@ export interface OperationAwaitArgs extends SessionScopedArgs {
 
 export interface OperationCancelArgs extends SessionScopedArgs {
   operationId: string;
+}
+
+export interface CooperateArgs extends SessionScopedArgs, ActionMetadataArgs {
+  action: CooperateAction;
+  policy?: ControlPolicy;
+  timeoutMs?: number;
+  maxTokens?: number;
 }
 
 // ── files.ts ────────────────────────────────────────────────────────────────
