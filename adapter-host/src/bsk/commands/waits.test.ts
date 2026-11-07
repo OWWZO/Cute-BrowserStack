@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { METHODS } from '../methods.js';
-import { waitForNavigation, waitMs } from './waits.js';
+import { waitForElement, waitForNavigation, waitMs } from './waits.js';
 import { RecordingCaller } from './test-support.js';
 
 describe('waitForNavigation', () => {
@@ -43,5 +43,46 @@ describe('waitMs', () => {
     const client = new RecordingCaller().reply(METHODS.toolWaitMs, { waited_ms: 0 });
     await waitMs(client, { durationMs: 0 });
     expect(client.last(METHODS.toolWaitMs).params).toEqual({ duration_ms: 0 });
+  });
+});
+
+describe('waitForElement', () => {
+  it('maps the state and bounded polling defaults', async () => {
+    const client = new RecordingCaller().reply(METHODS.toolWaitForElement, {
+      tab_id: 3,
+      satisfied: false,
+      attached: true,
+      visible: false,
+      elapsed_ms: 10_000,
+    });
+    const result = await waitForElement(client, {
+      sessionId: 's1',
+      selector: '#mask',
+      state: 'hidden',
+      tabId: 3,
+    });
+    expect(result.satisfied).toBe(false);
+    expect(client.last(METHODS.toolWaitForElement).params).toEqual({
+      session_id: 's1',
+      selector: '#mask',
+      state: 'hidden',
+      tab_id: 3,
+      timeout_ms: 10_000,
+      poll_ms: 100,
+    });
+    expect(client.last(METHODS.toolWaitForElement).options?.timeoutMs).toBe(25_000);
+  });
+
+  it('rejects invalid target and ranges before dispatch', async () => {
+    const client = new RecordingCaller();
+    for (const args of [
+      { sessionId: 's1', state: 'visible' as const },
+      { sessionId: 's1', selector: '#a', ref: '@e1', state: 'visible' as const },
+      { sessionId: 's1', selector: '#a', state: 'visible' as const, pollMs: 15 },
+      { sessionId: 's1', selector: '#a', state: 'visible' as const, timeoutMs: 300_001 },
+    ]) {
+      await expect(waitForElement(client, args)).rejects.toThrow();
+    }
+    expect(client.calls).toHaveLength(0);
   });
 });

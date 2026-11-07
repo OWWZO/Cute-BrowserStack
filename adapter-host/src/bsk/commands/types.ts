@@ -13,6 +13,8 @@ import type { BskCallOptions } from '../client.js';
 import type { Method } from '../methods.js';
 import type {
   ActionExpectation,
+  DragMode,
+  ElementState,
   KeyModifier,
   MouseButton,
   ScreenshotScope,
@@ -196,6 +198,27 @@ export interface WaitForNavigationArgs extends SessionScopedArgs, TimeoutArgs {
 
 export interface WaitMsArgs {
   durationMs: number;
+}
+
+export interface WaitForElementArgs extends SessionScopedArgs, TargetArgs, TimeoutArgs {
+  state?: ElementState;
+  pollMs?: number;
+}
+
+export interface DragArgs extends SessionScopedArgs, TimeoutArgs, ActionMetadataArgs {
+  source: string;
+  mode?: DragMode;
+  to?: string;
+  dx?: number;
+  dy?: number;
+  fromOffsetX?: number;
+  fromOffsetY?: number;
+  toOffsetX?: number;
+  toOffsetY?: number;
+  button?: MouseButton;
+  modifiers?: string | KeyModifier[];
+  holdMs?: number;
+  durationMs?: number;
 }
 
 // ── files.ts ────────────────────────────────────────────────────────────────

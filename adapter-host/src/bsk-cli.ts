@@ -60,6 +60,7 @@ type CommandLayer = Pick<
   | 'reload'
   | 'click'
   | 'hover'
+  | 'drag'
   | 'wheel'
   | 'scrollTo'
   | 'focus'
@@ -83,6 +84,7 @@ type CommandLayer = Pick<
   | 'frames'
   | 'cdp'
   | 'waitForNavigation'
+  | 'waitForElement'
   | 'waitMs'
   | 'requestHelp'
   | 'sessionStart'
@@ -933,6 +935,50 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
     );
   }
 
+  const dragCommand = program.command('drag <source>').description('drag an element to a target or by a delta');
+  dragCommand
+    .addOption(
+      new CommanderOption('--mode <mode>', 'press-move-release or click-move-click')
+        .choices(['press-move-release', 'click-move-click'])
+        .default('press-move-release'),
+    )
+    .option('--to <target>', 'destination ref or CSS selector')
+    .option('--dx <n>', 'relative x delta', (value: string) => parseFiniteNumber(value, '--dx'))
+    .option('--dy <n>', 'relative y delta', (value: string) => parseFiniteNumber(value, '--dy'))
+    .option('--from-offset-x <n>', 'source x offset', (value: string) => parseFiniteNumber(value, '--from-offset-x'), 0)
+    .option('--from-offset-y <n>', 'source y offset', (value: string) => parseFiniteNumber(value, '--from-offset-y'), 0)
+    .option('--to-offset-x <n>', 'target x offset', (value: string) => parseFiniteNumber(value, '--to-offset-x'))
+    .option('--to-offset-y <n>', 'target y offset', (value: string) => parseFiniteNumber(value, '--to-offset-y'))
+    .addOption(
+      new CommanderOption('--button <button>', 'left, middle, or right')
+        .choices(MOUSE_BUTTONS)
+        .default('left'),
+    )
+    .option('--modifiers <list>', 'comma-separated modifier names')
+    .option('--hold <duration>', 'hold before moving (0..5000ms)', parseDuration)
+    .option('--duration <duration>', 'travelling duration (1..5000ms)', parseTimeout)
+    .option('--timeout <duration>', 'drag timeout', parseTimeout);
+  addAction(runtime, dragCommand, 'drag', (positional, local, client, root) =>
+    runtime.command('drag')(client, {
+      sessionId: requiredSession(root, 'drag'),
+      tabId: root.tabId,
+      source: asString(positional[0], 'drag source'),
+      mode: local.mode as 'press-move-release' | 'click-move-click' | undefined,
+      to: typeof local.to === 'string' ? local.to : undefined,
+      dx: typeof local.dx === 'number' ? local.dx : undefined,
+      dy: typeof local.dy === 'number' ? local.dy : undefined,
+      fromOffsetX: typeof local.fromOffsetX === 'number' ? local.fromOffsetX : undefined,
+      fromOffsetY: typeof local.fromOffsetY === 'number' ? local.fromOffsetY : undefined,
+      toOffsetX: typeof local.toOffsetX === 'number' ? local.toOffsetX : undefined,
+      toOffsetY: typeof local.toOffsetY === 'number' ? local.toOffsetY : undefined,
+      button: local.button as MouseButton | undefined,
+      modifiers: typeof local.modifiers === 'string' ? local.modifiers : undefined,
+      holdMs: typeof local.hold === 'number' ? local.hold : undefined,
+      durationMs: typeof local.duration === 'number' ? local.duration : undefined,
+      timeoutMs: typeof local.timeout === 'number' ? local.timeout : undefined,
+    }),
+  );
+
   const fill = program.command('fill [target]').description('fill an input element');
   addCommonTargetOptions(fill);
   fill
@@ -1138,6 +1184,33 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
       tabId: root.tabId,
       waitUntil: typeof local.waitUntil === 'string' ? local.waitUntil as WaitUntil : undefined,
       timeoutMs: typeof local.timeout === 'number' ? local.timeout : undefined,
+    }),
+  );
+
+  const waitForElement = program
+    .command('wait-for-element [target]')
+    .description('wait until an element is visible, hidden, attached, or detached');
+  addCommonTargetOptions(waitForElement);
+  waitForElement
+    .addOption(
+      new CommanderOption('--state <state>', 'visible, hidden, attached, or detached')
+        .choices(['visible', 'hidden', 'attached', 'detached'])
+        .default('visible'),
+    )
+    .option('--timeout <duration>', 'element inspection budget (default 10s)', parseTimeout)
+    .option('--poll-ms <n>', 'poll interval (16..2000ms)', (value: string) =>
+      parsePositiveInteger(value, '--poll-ms'),
+    );
+  addAction(runtime, waitForElement, 'wait-for-element', (positional, local, client, root) =>
+    runtime.command('waitForElement')(client, {
+      sessionId: requiredSession(root, 'wait-for-element'),
+      tabId: root.tabId,
+      target: typeof positional[0] === 'string' ? positional[0] : undefined,
+      ref: typeof local.ref === 'string' ? local.ref : undefined,
+      selector: typeof local.selector === 'string' ? local.selector : undefined,
+      state: local.state as 'visible' | 'hidden' | 'attached' | 'detached' | undefined,
+      timeoutMs: typeof local.timeout === 'number' ? local.timeout : undefined,
+      pollMs: typeof local.pollMs === 'number' ? local.pollMs : undefined,
     }),
   );
 

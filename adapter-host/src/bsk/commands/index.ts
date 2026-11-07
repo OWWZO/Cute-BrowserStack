@@ -6,6 +6,7 @@
 export * from './types.js';
 export * from './args.js';
 export * from './interaction.js';
+export * from './drag.js';
 export * from './navigate.js';
 export * from './observe.js';
 export * from './evaluate.js';
