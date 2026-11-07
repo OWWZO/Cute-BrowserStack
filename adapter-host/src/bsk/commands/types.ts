@@ -260,6 +260,25 @@ export interface CooperateArgs extends SessionScopedArgs, ActionMetadataArgs {
   maxTokens?: number;
 }
 
+export type StepAction =
+  | 'click'
+  | 'press'
+  | 'fill'
+  | 'hover'
+  | 'select'
+  | 'drag'
+  | 'scroll-to'
+  | 'wheel'
+  | 'navigate';
+
+export interface StepArgs extends SessionScopedArgs, ActionMetadataArgs {
+  action: StepAction;
+  params: Record<string, unknown>;
+  policy?: ControlPolicy;
+  untilVisible?: string;
+  waitTimeoutMs?: number;
+}
+
 // ── files.ts ────────────────────────────────────────────────────────────────
 
 export interface UploadFileContent {

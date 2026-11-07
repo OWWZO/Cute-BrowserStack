@@ -10,6 +10,8 @@ export * from './drag.js';
 export * from './extract.js';
 export * from './dialog.js';
 export * from './cooperate.js';
+export * from './step.js';
+export * from './outcome.js';
 export * from './navigate.js';
 export * from './observe.js';
 export * from './evaluate.js';

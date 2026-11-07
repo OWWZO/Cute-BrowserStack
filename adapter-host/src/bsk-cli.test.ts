@@ -23,6 +23,7 @@ const EXPECTED_COMMANDS = [
   'dialog',
   'operation',
   'cooperate',
+  'step',
   'wheel',
   'scroll-to',
   'focus',

@@ -24,6 +24,7 @@ import {
   parseExtractFieldsJson,
   validateExtractFields,
 } from './bsk/commands/extract.js';
+import { isBskCommandExit } from './bsk/commands/outcome.js';
 import { validateScreenshotChunk } from './bsk/commands/screenshot.js';
 import type { BskCaller } from './bsk/commands/types.js';
 import {
@@ -74,6 +75,7 @@ type CommandLayer = Pick<
   | 'operationAwait'
   | 'operationCancel'
   | 'cooperate'
+  | 'step'
   | 'wheel'
   | 'scrollTo'
   | 'focus'
@@ -578,6 +580,7 @@ class BskCliRuntime {
   private closePromise?: Promise<void>;
   private activeController?: AbortController;
   private interrupted = false;
+  private resultExitCode = 0;
 
   constructor(options: BskCliBuildOptions) {
     this.providedClient = options.client;
@@ -697,9 +700,13 @@ class BskCliRuntime {
         throw new BskRpcError({ code: 'cancelled', message: 'interrupted by SIGINT' });
       }
       const caller = this.abortableCaller(client, controller.signal, root);
-      const result = await this.runWithSessionRecovery(handler, caller, root, controller.signal);
+      let result = await this.runWithSessionRecovery(handler, caller, root, controller.signal);
       if (controller.signal.aborted) {
         throw new BskRpcError({ code: 'cancelled', message: 'interrupted by SIGINT' });
+      }
+      if (isBskCommandExit(result)) {
+        this.resultExitCode = result.exitCode;
+        result = result.value;
       }
       if (result !== SUPPRESS_OUTPUT) {
         if (root.json) {
@@ -756,6 +763,10 @@ class BskCliRuntime {
       if (client?.close) await client.close();
     })();
     return this.closePromise;
+  }
+
+  exitCode(): number {
+    return this.resultExitCode;
   }
 }
 
@@ -1613,6 +1624,59 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
     }),
   );
 
+  const stepCommand = program
+    .command('step')
+    .description('execute exactly one action, optionally wait, then synchronize state');
+  stepCommand
+    .addOption(
+      new CommanderOption('--action <action>', 'one browser action')
+        .choices([
+          'click',
+          'press',
+          'fill',
+          'hover',
+          'select',
+          'drag',
+          'scroll-to',
+          'wheel',
+          'navigate',
+        ])
+        .makeOptionMandatory(),
+    )
+    .option('--params <json>', 'action protocol fields as a JSON object')
+    .addOption(
+      new CommanderOption('--policy <policy>', 'post-action sync policy')
+        .choices(['auto', 'strict', 'target'])
+        .default('auto'),
+    )
+    .option('--until-visible <selector>', 'known main-document selector that must become visible')
+    .option('--wait-timeout-ms <n>', 'readiness budget (1..25000ms)', (value: string) =>
+      parsePositiveInteger(value, '--wait-timeout-ms'),
+    );
+  addAction(runtime, stepCommand, 'step', (_positional, local, client, root) => {
+    const action = local.action;
+    if (typeof action !== 'string') throw new BskUsageError('step requires --action');
+    if (typeof local.params !== 'string') throw new BskUsageError('step requires --params JSON');
+    return runtime.command('step')(client, {
+      sessionId: requiredSession(root, 'step'),
+      tabId: root.tabId,
+      action: action as
+        | 'click'
+        | 'press'
+        | 'fill'
+        | 'hover'
+        | 'select'
+        | 'drag'
+        | 'scroll-to'
+        | 'wheel'
+        | 'navigate',
+      params: parseJsonObject(local.params, '--params'),
+      policy: local.policy as 'auto' | 'strict' | 'target' | undefined,
+      untilVisible: typeof local.untilVisible === 'string' ? local.untilVisible : undefined,
+      waitTimeoutMs: typeof local.waitTimeoutMs === 'number' ? local.waitTimeoutMs : undefined,
+    });
+  });
+
   // ── Session lifecycle ─────────────────────────────────────────────────────
   const session = program.command('session').description('manage browser sessions');
   const sessionStart = session.command('start').description('start a session');
@@ -1814,7 +1878,7 @@ export async function runBskCli(
   const args = hoistRootOptions(argv.slice(2)) as string[];
   try {
     await cli.parseAsync(args, { from: 'user' });
-    return 0;
+    return runtime.exitCode();
   } catch (error) {
     if (isCommanderControlFlow(error)) return 0;
     const stderr = options.stderr ?? process.stderr;
