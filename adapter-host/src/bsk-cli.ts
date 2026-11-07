@@ -25,6 +25,7 @@ import {
   validateExtractFields,
 } from './bsk/commands/extract.js';
 import { isBskCommandExit } from './bsk/commands/outcome.js';
+import { projectObservation } from './bsk/commands/view.js';
 import { validateScreenshotChunk } from './bsk/commands/screenshot.js';
 import type { BskCaller } from './bsk/commands/types.js';
 import {
@@ -1675,6 +1676,42 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
       untilVisible: typeof local.untilVisible === 'string' ? local.untilVisible : undefined,
       waitTimeoutMs: typeof local.waitTimeoutMs === 'number' ? local.waitTimeoutMs : undefined,
     });
+  });
+
+  const viewCommand = program
+    .command('view <file>')
+    .description('read a saved observation locally without contacting the browser');
+  viewCommand
+    .option('--start-line <n>', 'first VOM line (1-based)', (value: string) =>
+      parsePositiveInteger(value, '--start-line'),
+    )
+    .option('--line-count <n>', 'maximum displayed lines (1..2000)', (value: string) =>
+      parsePositiveInteger(value, '--line-count'),
+    )
+    .option('--find <text>', 'literal, case-sensitive search');
+  viewCommand.action(async (...raw: unknown[]) => {
+    const local = (raw[raw.length - 2] ?? {}) as LocalOptions;
+    const positional = raw.slice(0, -2);
+    const file = path.resolve(asString(positional[0], 'view file'));
+    const stat = await fs.promises.stat(file);
+    if (stat.size > 32 * 1024 * 1024) {
+      throw new BskUsageError('observation file exceeds 32 MiB');
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(await fs.promises.readFile(file, 'utf8'));
+    } catch (error) {
+      throw new BskUsageError(
+        `decode observation file: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const projected = projectObservation(value, {
+      file,
+      startLine: typeof local.startLine === 'number' ? local.startLine : undefined,
+      lineCount: typeof local.lineCount === 'number' ? local.lineCount : undefined,
+      find: typeof local.find === 'string' ? local.find : undefined,
+    });
+    runtime.writeOut(`${JSON.stringify(projected, null, 2)}\n`);
   });
 
   // ── Session lifecycle ─────────────────────────────────────────────────────

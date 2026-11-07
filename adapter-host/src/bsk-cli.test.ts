@@ -24,6 +24,7 @@ const EXPECTED_COMMANDS = [
   'operation',
   'cooperate',
   'step',
+  'view',
   'wheel',
   'scroll-to',
   'focus',
