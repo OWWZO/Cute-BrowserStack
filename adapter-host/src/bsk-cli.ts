@@ -8,6 +8,7 @@
  */
 
 import * as fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { InvalidArgumentError, Command, Option as CommanderOption } from 'commander';
@@ -18,6 +19,11 @@ import {
   type BskClientOptions,
 } from './bsk/client.js';
 import * as commandLayer from './bsk/commands/index.js';
+import {
+  extractToCsv,
+  parseExtractFieldsJson,
+  validateExtractFields,
+} from './bsk/commands/extract.js';
 import { validateScreenshotChunk } from './bsk/commands/screenshot.js';
 import type { BskCaller } from './bsk/commands/types.js';
 import {
@@ -61,6 +67,7 @@ type CommandLayer = Pick<
   | 'click'
   | 'hover'
   | 'drag'
+  | 'extract'
   | 'wheel'
   | 'scrollTo'
   | 'focus'
@@ -136,6 +143,7 @@ interface RootOptions {
  * client's own grace timer is still the authority on the call's outcome.
  */
 export const SIGINT_GRACE_MS = 1_800;
+const SUPPRESS_OUTPUT = Symbol('bsk.suppressOutput');
 
 type LocalOptions = Record<string, unknown>;
 type CommandHandler = (
@@ -686,10 +694,12 @@ class BskCliRuntime {
       if (controller.signal.aborted) {
         throw new BskRpcError({ code: 'cancelled', message: 'interrupted by SIGINT' });
       }
-      if (root.json) {
-        this.writeOut(`${JSON.stringify(result, null, 2)}\n`);
-      } else {
-        this.writeOut(`${humanLine(label, result, root.session?.trim())}\n`);
+      if (result !== SUPPRESS_OUTPUT) {
+        if (root.json) {
+          this.writeOut(`${JSON.stringify(result, null, 2)}\n`);
+        } else {
+          this.writeOut(`${humanLine(label, result, root.session?.trim())}\n`);
+        }
       }
       return result;
     } finally {
@@ -748,7 +758,12 @@ function addCommonTargetOptions(command: Command): void {
     .option('--selector <css>', 'CSS selector');
 }
 
-function addAction(runtime: BskCliRuntime, command: Command, label: string, handler: CommandHandler): void {
+function addAction(
+  runtime: BskCliRuntime,
+  command: Command,
+  label: string,
+  handler: CommandHandler,
+): void {
   command.action(async (...raw: unknown[]) => {
     const actionCommand = raw[raw.length - 1] as Command;
     const local = (raw[raw.length - 2] ?? {}) as LocalOptions;
@@ -978,6 +993,127 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
       timeoutMs: typeof local.timeout === 'number' ? local.timeout : undefined,
     }),
   );
+
+  const extractCommand = program
+    .command('extract <action>')
+    .description('discover, extract a table, or extract list items');
+  extractCommand
+    .option('--selector <css>', 'container CSS selector')
+    .option('--ref <ref>', 'fresh DOM reference')
+    .option('--target <target-id>', 'target id returned by extract discover')
+    .option('--item-selector <css>', 'list item selector relative to the container')
+    .option('--fields <path>', 'JSON file containing {"fields":[...]}')
+    .option('--fields-json <json>', 'inline {"fields":[...]}')
+    .option('--max-rows <n>', 'row limit', (value: string) => parsePositiveInteger(value, '--max-rows'))
+    .option('--max-columns <n>', 'column limit', (value: string) => parsePositiveInteger(value, '--max-columns'))
+    .option('--max-bytes <n>', 'byte limit', (value: string) => parsePositiveInteger(value, '--max-bytes'))
+    .option('--timeout-ms <n>', 'renderer collection budget in ms', (value: string) =>
+      parsePositiveInteger(value, '--timeout-ms'),
+    )
+    .addOption(
+      new CommanderOption('--format <format>', 'json or csv')
+        .choices(['json', 'csv'])
+        .default('json'),
+    )
+    .option('--out <path>', 'write output to a file')
+    .option('--overwrite', 'replace existing output files')
+    .option('--csv-safe', 'prefix formula-like CSV cells');
+  addAction(runtime, extractCommand, 'extract', async (positional, local, client, root) => {
+    const action = asString(positional[0], 'extract action');
+    if (!['discover', 'table', 'list'].includes(action)) {
+      throw new BskUsageError('extract action must be discover, table, or list');
+    }
+    const format = local.format === 'csv' ? 'csv' : 'json';
+    const out = typeof local.out === 'string' ? local.out : undefined;
+    if (action === 'discover' && format === 'csv') {
+      throw new BskUsageError('discover supports JSON output only');
+    }
+    if (local.overwrite === true && out === undefined) {
+      throw new BskUsageError('--overwrite requires --out');
+    }
+    if (local.csvSafe === true && format !== 'csv') {
+      throw new BskUsageError('--csv-safe requires --format csv');
+    }
+    if (root.json && format === 'csv' && out === undefined) {
+      throw new BskUsageError('--json with --format csv requires --out');
+    }
+    if (local.fields !== undefined && local.fieldsJson !== undefined) {
+      throw new BskUsageError('--fields conflicts with --fields-json');
+    }
+    let fields: ReturnType<typeof validateExtractFields> | undefined;
+    if (typeof local.fields === 'string') {
+      const bytes = await fs.promises.readFile(local.fields);
+      if (bytes.byteLength > 262_144) throw new BskUsageError('fields JSON exceeds 256 KiB');
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(bytes.toString('utf8'));
+      } catch (error) {
+        throw new BskUsageError(
+          `parse extraction fields: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      fields = validateExtractFields(parsed);
+    } else if (typeof local.fieldsJson === 'string') {
+      fields = parseExtractFieldsJson(local.fieldsJson);
+    }
+    if (out !== undefined && local.overwrite !== true) {
+      for (const candidate of format === 'csv' ? [out, `${out}.meta.json`] : [out]) {
+        if (fs.existsSync(path.resolve(candidate))) {
+          throw new BskUsageError(`output exists: ${candidate} (use --overwrite)`);
+        }
+      }
+    }
+    const result = await runtime.command('extract')(client, {
+      sessionId: requiredSession(root, 'extract'),
+      tabId: root.tabId,
+      action: action as 'discover' | 'table' | 'list',
+      selector: typeof local.selector === 'string' ? local.selector : undefined,
+      ref: typeof local.ref === 'string' ? local.ref : undefined,
+      targetId: typeof local.target === 'string' ? local.target : undefined,
+      itemSelector: typeof local.itemSelector === 'string' ? local.itemSelector : undefined,
+      fields,
+      maxRows: typeof local.maxRows === 'number' ? local.maxRows : undefined,
+      maxColumns: typeof local.maxColumns === 'number' ? local.maxColumns : undefined,
+      maxBytes: typeof local.maxBytes === 'number' ? local.maxBytes : undefined,
+      timeoutMs: typeof local.timeoutMs === 'number' ? local.timeoutMs : undefined,
+    });
+    const csv = format === 'csv'
+      ? extractToCsv(result, local.csvSafe === true, (value) =>
+        createHash('sha256').update(value, 'utf8').digest('hex'))
+      : undefined;
+    if (out === undefined) {
+      if (csv !== undefined) {
+        runtime.writeOut(csv.csv);
+        return SUPPRESS_OUTPUT;
+      }
+      return result;
+    }
+    const absolute = path.resolve(out);
+    await fs.promises.mkdir(path.dirname(absolute), { recursive: true });
+    const bytes = csv === undefined
+      ? Buffer.from(`${JSON.stringify(result, null, 2)}\n`, 'utf8')
+      : Buffer.from(csv.csv, 'utf8');
+    await fs.promises.writeFile(absolute, bytes);
+    const relativePath = path.relative(process.cwd(), absolute).split(path.sep).join('/');
+    const artifacts = [{ relativePath, size: bytes.length, mime: format === 'csv' ? 'text/csv' : 'application/json' }];
+    if (csv !== undefined) {
+      const metadataPath = `${absolute}.meta.json`;
+      const metadataBytes = Buffer.from(`${JSON.stringify(csv.metadata, null, 2)}\n`, 'utf8');
+      await fs.promises.writeFile(metadataPath, metadataBytes);
+      artifacts.push({
+        relativePath: path.relative(process.cwd(), metadataPath).split(path.sep).join('/'),
+        size: metadataBytes.length,
+        mime: 'application/json',
+      });
+    }
+    return {
+      path: relativePath,
+      byte_size: bytes.length,
+      coverage: result.coverage,
+      warnings: result.warnings,
+      artifacts,
+    };
+  });
 
   const fill = program.command('fill [target]').description('fill an input element');
   addCommonTargetOptions(fill);

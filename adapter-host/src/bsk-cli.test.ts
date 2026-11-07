@@ -19,6 +19,7 @@ const EXPECTED_COMMANDS = [
   'click',
   'hover',
   'drag',
+  'extract',
   'wheel',
   'scroll-to',
   'focus',

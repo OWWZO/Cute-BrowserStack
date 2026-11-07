@@ -15,6 +15,8 @@ import type {
   ActionExpectation,
   DragMode,
   ElementState,
+  ExtractAction,
+  ExtractField,
   KeyModifier,
   MouseButton,
   ScreenshotScope,
@@ -219,6 +221,18 @@ export interface DragArgs extends SessionScopedArgs, TimeoutArgs, ActionMetadata
   modifiers?: string | KeyModifier[];
   holdMs?: number;
   durationMs?: number;
+}
+
+export interface ExtractArgs extends SessionScopedArgs, TimeoutArgs {
+  action: ExtractAction;
+  selector?: string;
+  ref?: string;
+  targetId?: string;
+  itemSelector?: string;
+  fields?: ExtractField[];
+  maxRows?: number;
+  maxColumns?: number;
+  maxBytes?: number;
 }
 
 // ── files.ts ────────────────────────────────────────────────────────────────
