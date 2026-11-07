@@ -235,6 +235,22 @@ export interface ExtractArgs extends SessionScopedArgs, TimeoutArgs {
   maxBytes?: number;
 }
 
+export interface DialogStatusArgs extends SessionScopedArgs {}
+
+export interface DialogHandleArgs extends SessionScopedArgs {
+  dialogId: string;
+  text?: string;
+}
+
+export interface OperationAwaitArgs extends SessionScopedArgs {
+  operationId: string;
+  waitMs?: number;
+}
+
+export interface OperationCancelArgs extends SessionScopedArgs {
+  operationId: string;
+}
+
 // ── files.ts ────────────────────────────────────────────────────────────────
 
 export interface UploadFileContent {

@@ -20,6 +20,8 @@ const EXPECTED_COMMANDS = [
   'hover',
   'drag',
   'extract',
+  'dialog',
+  'operation',
   'wheel',
   'scroll-to',
   'focus',
@@ -150,6 +152,15 @@ describe('buildBskCli', () => {
       'list',
       'return',
       'select',
+    ]);
+    expect(findCommand(program, 'dialog').commands.map((command) => command.name()).sort()).toEqual([
+      'accept',
+      'dismiss',
+      'status',
+    ]);
+    expect(findCommand(program, 'operation').commands.map((command) => command.name()).sort()).toEqual([
+      'await',
+      'cancel',
     ]);
   });
 

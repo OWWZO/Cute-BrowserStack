@@ -68,6 +68,11 @@ type CommandLayer = Pick<
   | 'hover'
   | 'drag'
   | 'extract'
+  | 'dialogStatus'
+  | 'dialogAccept'
+  | 'dialogDismiss'
+  | 'operationAwait'
+  | 'operationCancel'
   | 'wheel'
   | 'scrollTo'
   | 'focus'
@@ -77,6 +82,7 @@ type CommandLayer = Pick<
   | 'select'
   | 'upload'
   | 'download'
+  | 'readTransfer'
   | 'snapshot'
   | 'observe'
   | 'getHtml'
@@ -1469,6 +1475,113 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
     .option('--overwrite')
     .option('--timeout <duration>', 'download timeout', parseTimeout);
   addUnsupportedRemoteAction(download, 'download');
+
+  // ── Native dialog and suspended operation recovery ───────────────────────
+  const dialog = program.command('dialog').description('inspect and decide native JavaScript dialogs');
+  const dialogStatusCommand = dialog.command('status').description('list pending native dialogs');
+  addAction(runtime, dialogStatusCommand, 'dialog status', (_positional, _local, client, root) =>
+    runtime.command('dialogStatus')(client, {
+      sessionId: requiredSession(root, 'dialog status'),
+      tabId: root.tabId,
+    }),
+  );
+  const dialogAcceptCommand = dialog
+    .command('accept <dialog-id>')
+    .description('accept a native dialog')
+    .option('--text <text>', 'prompt input, including an explicit empty string');
+  addAction(runtime, dialogAcceptCommand, 'dialog accept', (positional, local, client, root) =>
+    runtime.command('dialogAccept')(client, {
+      sessionId: requiredSession(root, 'dialog accept'),
+      dialogId: asString(positional[0], 'dialog id'),
+      text: typeof local.text === 'string' ? local.text : undefined,
+    }),
+  );
+  const dialogDismissCommand = dialog
+    .command('dismiss <dialog-id>')
+    .description('dismiss a native dialog');
+  addAction(runtime, dialogDismissCommand, 'dialog dismiss', (positional, _local, client, root) =>
+    runtime.command('dialogDismiss')(client, {
+      sessionId: requiredSession(root, 'dialog dismiss'),
+      dialogId: asString(positional[0], 'dialog id'),
+    }),
+  );
+
+  const operation = program
+    .command('operation')
+    .description('retrieve or cancel an operation suspended by a native dialog');
+  const operationAwaitCommand = operation
+    .command('await <operation-id>')
+    .description('retrieve the original tool result without repeating its browser action')
+    .option('--wait-ms <n>', 'bounded wait in milliseconds (0..60000)', (value: string) =>
+      parseDuration(value),
+    )
+    .option('--out <path>', 'save a completed download result')
+    .option('--overwrite', 'replace an existing saved download');
+  addAction(runtime, operationAwaitCommand, 'operation await', async (positional, local, client, root) => {
+    const out = typeof local.out === 'string' ? local.out : undefined;
+    if (local.overwrite === true && out === undefined) {
+      throw new BskUsageError('--overwrite requires --out');
+    }
+    const absolute = out === undefined ? undefined : path.resolve(out);
+    if (absolute !== undefined && local.overwrite !== true && fs.existsSync(absolute)) {
+      throw new BskUsageError(`output exists: ${out} (use --overwrite)`);
+    }
+    const operationResult = await runtime.command('operationAwait')(client, {
+      sessionId: requiredSession(root, 'operation await'),
+      operationId: asString(positional[0], 'operation id'),
+      waitMs: typeof local.waitMs === 'number' ? local.waitMs : undefined,
+    });
+    const record = operationResult as Record<string, unknown>;
+    const result = record.result;
+    if (absolute === undefined) {
+      if (record.method === 'tool.download' && record.state === 'completed') {
+        return {
+          ...record,
+          result: {
+            ...(typeof result === 'object' && result !== null ? result as Record<string, unknown> : {}),
+            saved: false,
+            save_hint: 'Use operation await with --out PATH; do not repeat the browser action',
+          },
+        };
+      }
+      return record;
+    }
+    if (record.method !== 'tool.download') {
+      throw new BskUsageError('--out is only supported for download operations');
+    }
+    if (record.state !== 'completed') {
+      throw new BskUsageError('--out requires a completed download operation');
+    }
+    const transferId = typeof result === 'object' && result !== null
+      ? (result as Record<string, unknown>).transfer_id
+      : undefined;
+    if (typeof transferId !== 'string' || transferId.length === 0) {
+      throw new BskUsageError('completed download has no retained transfer id');
+    }
+    const bytes = await runtime.command('readTransfer')(client, { transferId });
+    await fs.promises.mkdir(path.dirname(absolute), { recursive: true });
+    await fs.promises.writeFile(absolute, bytes);
+    const relativePath = path.relative(process.cwd(), absolute).split(path.sep).join('/');
+    return {
+      ...record,
+      result: {
+        ...(result as Record<string, unknown>),
+        path: relativePath,
+        saved: true,
+        byte_size: bytes.length,
+      },
+      artifacts: [{ relativePath, size: bytes.length, mime: 'application/octet-stream' }],
+    };
+  });
+  const operationCancelCommand = operation
+    .command('cancel <operation-id>')
+    .description('cancel an outstanding operation and reject its pending modal');
+  addAction(runtime, operationCancelCommand, 'operation cancel', (positional, _local, client, root) =>
+    runtime.command('operationCancel')(client, {
+      sessionId: requiredSession(root, 'operation cancel'),
+      operationId: asString(positional[0], 'operation id'),
+    }),
+  );
 
   // ── Session lifecycle ─────────────────────────────────────────────────────
   const session = program.command('session').description('manage browser sessions');
