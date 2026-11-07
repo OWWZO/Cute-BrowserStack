@@ -25,6 +25,7 @@ const EXPECTED_COMMANDS = [
   'cooperate',
   'step',
   'view',
+  'video',
   'wheel',
   'scroll-to',
   'focus',
@@ -165,6 +166,14 @@ describe('buildBskCli', () => {
     expect(findCommand(program, 'operation').commands.map((command) => command.name()).sort()).toEqual([
       'await',
       'cancel',
+    ]);
+    expect(findCommand(program, 'video').commands.map((command) => command.name()).sort()).toEqual([
+      'discard',
+      'list',
+      'save',
+      'start',
+      'status',
+      'stop',
     ]);
   });
 

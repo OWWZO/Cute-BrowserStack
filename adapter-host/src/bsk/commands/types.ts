@@ -19,6 +19,7 @@ import type {
   ExtractField,
   ControlPolicy,
   ControllerInfo,
+  VideoQuality,
   CooperateAction,
   KeyModifier,
   MouseButton,
@@ -278,6 +279,24 @@ export interface StepArgs extends SessionScopedArgs, ActionMetadataArgs {
   policy?: ControlPolicy;
   untilVisible?: string;
   waitTimeoutMs?: number;
+}
+
+export interface VideoStartArgs extends SessionScopedArgs {
+  durationMs: number;
+  quality?: VideoQuality;
+  requestId: string;
+}
+
+export interface VideoSelectorArgs {
+  recordingId?: string;
+  browser?: string;
+}
+
+export interface VideoReadArgs {
+  browser: string;
+  recordingId: string;
+  capability: string;
+  offset: number;
 }
 
 // ── files.ts ────────────────────────────────────────────────────────────────

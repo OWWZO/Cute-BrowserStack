@@ -8,7 +8,8 @@
  */
 
 import * as fs from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { InvalidArgumentError, Command, Option as CommanderOption } from 'commander';
@@ -24,8 +25,13 @@ import {
   parseExtractFieldsJson,
   validateExtractFields,
 } from './bsk/commands/extract.js';
-import { isBskCommandExit } from './bsk/commands/outcome.js';
+import { BskCommandExit, isBskCommandExit } from './bsk/commands/outcome.js';
 import { projectObservation } from './bsk/commands/view.js';
+import {
+  assertSavableRecording,
+  validRecordingId,
+  validateVideoChunk,
+} from './bsk/commands/video.js';
 import { validateScreenshotChunk } from './bsk/commands/screenshot.js';
 import type { BskCaller } from './bsk/commands/types.js';
 import {
@@ -41,6 +47,8 @@ import type {
   MouseButton,
   ScreenshotScope,
   TabScope,
+  VideoGrant,
+  VideoRecording,
   WaitUntil,
 } from './bsk/protocol.js';
 
@@ -77,6 +85,14 @@ type CommandLayer = Pick<
   | 'operationCancel'
   | 'cooperate'
   | 'step'
+  | 'videoCapabilities'
+  | 'videoStart'
+  | 'videoStatus'
+  | 'videoStop'
+  | 'videoRead'
+  | 'videoList'
+  | 'videoDiscard'
+  | 'videoExported'
   | 'wheel'
   | 'scrollTo'
   | 'focus'
@@ -771,6 +787,134 @@ class BskCliRuntime {
   exitCode(): number {
     return this.resultExitCode;
   }
+}
+
+interface VideoCacheEntry {
+  browser: string;
+  capability: string;
+  recording: VideoRecording;
+}
+
+function videoCacheDir(): string {
+  return path.join(os.homedir(), '.bsk', 'adapter-host', 'video');
+}
+
+function videoCachePath(recordingId: string): string {
+  if (!validRecordingId(recordingId)) throw new BskUsageError('invalid recording ID');
+  return path.join(videoCacheDir(), `video-${recordingId}.json`);
+}
+
+async function rememberVideoGrant(entry: VideoCacheEntry): Promise<void> {
+  const target = videoCachePath(entry.recording.recording_id);
+  await fs.promises.mkdir(path.dirname(target), { recursive: true });
+  const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+  await fs.promises.writeFile(temp, JSON.stringify(entry), 'utf8');
+  await fs.promises.rename(temp, target);
+}
+
+async function readVideoGrant(recordingId: string): Promise<VideoCacheEntry | undefined> {
+  try {
+    const value = JSON.parse(await fs.promises.readFile(videoCachePath(recordingId), 'utf8')) as
+      VideoCacheEntry;
+    return value.recording.recording_id === recordingId ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function resolveVideoGrant(
+  runtime: BskCliRuntime,
+  client: BskCaller,
+  recordingId: string | undefined,
+  browser: string | undefined,
+): Promise<VideoCacheEntry> {
+  if (recordingId !== undefined && !validRecordingId(recordingId)) {
+    throw new BskUsageError('invalid recording ID');
+  }
+  if (recordingId !== undefined && browser === undefined) {
+    const cached = await readVideoGrant(recordingId);
+    if (cached !== undefined && cached.recording.expires_at > Date.now()) return cached;
+  }
+  await runtime.command('videoCapabilities')(client, {
+    ...(browser === undefined ? {} : { browser }),
+  });
+  const listing = await runtime.command('videoList')(client, {
+    ...(browser === undefined ? {} : { browser }),
+  });
+  const entries = listing.recordings.map((grant: VideoGrant) => ({
+    browser: listing.browser,
+    capability: grant.capability,
+    recording: grant.recording,
+  }));
+  for (const entry of entries) await rememberVideoGrant(entry);
+  const matches = entries.filter(
+    (entry: VideoCacheEntry) =>
+      recordingId === undefined || entry.recording.recording_id === recordingId,
+  );
+  if (matches.length !== 1) {
+    throw new BskUsageError(
+      `choose one recording with --recording (${matches.length} matches); use bsk video list`,
+    );
+  }
+  return matches[0];
+}
+
+async function saveVideoGrant(
+  runtime: BskCliRuntime,
+  client: BskCaller,
+  entry: VideoCacheEntry,
+  out: string,
+  overwrite: boolean,
+): Promise<{ relativePath: string; byteSize: number }> {
+  const recording = entry.recording;
+  assertSavableRecording(recording);
+  const absolute = path.resolve(out);
+  if (!overwrite && fs.existsSync(absolute)) {
+    throw new BskUsageError(`output exists: ${out} (use --overwrite)`);
+  }
+  await fs.promises.mkdir(path.dirname(absolute), { recursive: true });
+  const temp = path.join(
+    path.dirname(absolute),
+    `.bsk-video-${process.pid}-${randomUUID()}.part`,
+  );
+  const handle = await fs.promises.open(temp, 'w');
+  let offset = 0;
+  try {
+    while (offset < recording.byte_size) {
+      const chunk = await runtime.command('videoRead')(client, {
+        browser: entry.browser,
+        recordingId: recording.recording_id,
+        capability: entry.capability,
+        offset,
+      });
+      const bytes = validateVideoChunk(
+        chunk,
+        recording.recording_id,
+        offset,
+        recording.byte_size,
+      );
+      await handle.write(bytes);
+      offset = chunk.next_offset;
+    }
+    await handle.sync();
+    await handle.close();
+    if (overwrite && fs.existsSync(absolute)) await fs.promises.unlink(absolute);
+    await fs.promises.rename(temp, absolute);
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await fs.promises.unlink(temp).catch(() => undefined);
+    throw error;
+  }
+  await runtime.command('videoExported')(client, {
+    browser: entry.browser,
+    recordingId: recording.recording_id,
+    capability: entry.capability,
+    offset: 0,
+  }).catch(() => undefined);
+  return {
+    relativePath: path.relative(process.cwd(), absolute).split(path.sep).join('/'),
+    byteSize: recording.byte_size,
+  };
 }
 
 function addCommonTargetOptions(command: Command): void {
@@ -1714,6 +1858,202 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
       find: typeof local.find === 'string' ? local.find : undefined,
     });
     runtime.writeOut(`${JSON.stringify(projected, null, 2)}\n`);
+  });
+
+  const video = program.command('video').description('record and save browser task tabs');
+  const videoStart = video.command('start').description('start a nonblocking H.264 MP4 recording');
+  videoStart
+    .option('--duration <duration>', 'maximum recording duration (default 60s)', parseDuration)
+    .option('--max-duration <duration>', 'alias for --duration', parseDuration)
+    .addOption(
+      new CommanderOption('--quality <quality>', 'standard or clear')
+        .choices(['standard', 'clear'])
+        .default('standard'),
+    )
+    .option('--request-id <id>', 'reuse this id to recover a lost start reply');
+  addAction(runtime, videoStart, 'video start', async (_positional, local, client, root) => {
+    if (local.duration !== undefined && local.maxDuration !== undefined) {
+      throw new BskUsageError('use only one of --duration or --max-duration');
+    }
+    const sessionId = requiredSession(root, 'video start');
+    const durationMs = (local.duration ?? local.maxDuration ?? 60_000) as number;
+    await runtime.command('videoCapabilities')(client, { sessionId });
+    const entry = await runtime.command('videoStart')(client, {
+      sessionId,
+      tabId: root.tabId,
+      durationMs,
+      quality: local.quality as 'standard' | 'clear' | undefined,
+      requestId: typeof local.requestId === 'string' ? local.requestId : randomUUID(),
+    });
+    await rememberVideoGrant(entry);
+    return { recording: entry.recording, path: null };
+  });
+
+  const videoList = video.command('list').description('list retained recordings');
+  addAction(runtime, videoList, 'video list', async (_positional, _local, client, root) => {
+    await runtime.command('videoCapabilities')(client, {
+      ...(root.browser === undefined ? {} : { browser: root.browser }),
+    });
+    const listing = await runtime.command('videoList')(client, {
+      ...(root.browser === undefined ? {} : { browser: root.browser }),
+    });
+    const entries = listing.recordings.map((grant) => ({
+      browser: listing.browser,
+      capability: grant.capability,
+      recording: grant.recording,
+    }));
+    for (const entry of entries) await rememberVideoGrant(entry);
+    return {
+      browser: listing.browser,
+      recordings: entries.map((entry) => entry.recording),
+    };
+  });
+
+  const selectedRecording = (
+    positional: readonly unknown[],
+    local: LocalOptions,
+  ): string | undefined => {
+    const fromPositional = typeof positional[0] === 'string' ? positional[0] : undefined;
+    const fromFlag = typeof local.recording === 'string' ? local.recording : undefined;
+    if (fromPositional !== undefined && fromFlag !== undefined && fromPositional !== fromFlag) {
+      throw new BskUsageError('recording id positional conflicts with --recording');
+    }
+    return fromFlag ?? fromPositional;
+  };
+
+  const videoStatus = video
+    .command('status [recording-id]')
+    .description('read recording state')
+    .option('--recording <id>', 'recording id; omit when exactly one matches');
+  addAction(runtime, videoStatus, 'video status', async (positional, local, client, root) => {
+    const entry = await resolveVideoGrant(
+      runtime,
+      client,
+      selectedRecording(positional, local),
+      root.browser,
+    );
+    const status = await runtime.command('videoStatus')(client, {
+      browser: entry.browser,
+      recordingId: entry.recording.recording_id,
+      capability: entry.capability,
+      offset: 0,
+    });
+    entry.recording = status.recording;
+    await rememberVideoGrant(entry);
+    return { recording: status.recording, path: null };
+  });
+
+  const videoStop = video
+    .command('stop [recording-id]')
+    .description('stop a recording idempotently')
+    .option('--recording <id>', 'recording id; omit when exactly one matches')
+    .option('--out <path>', 'save the finished MP4 at this path')
+    .option('--overwrite', 'replace an existing video file');
+  addAction(runtime, videoStop, 'video stop', async (positional, local, client, root) => {
+    const out = typeof local.out === 'string' ? local.out : undefined;
+    if (local.overwrite === true && out === undefined) {
+      throw new BskUsageError('--overwrite requires --out');
+    }
+    if (out !== undefined && local.overwrite !== true && fs.existsSync(path.resolve(out))) {
+      throw new BskUsageError(`output exists: ${out} (use --overwrite)`);
+    }
+    const entry = await resolveVideoGrant(
+      runtime,
+      client,
+      selectedRecording(positional, local),
+      root.browser,
+    );
+    const stopped = await runtime.command('videoStop')(client, {
+      browser: entry.browser,
+      recordingId: entry.recording.recording_id,
+      capability: entry.capability,
+      offset: 0,
+    });
+    entry.recording = stopped.recording;
+    let saved: { relativePath: string; byteSize: number } | undefined;
+    if (out !== undefined) {
+      saved = await saveVideoGrant(runtime, client, entry, out, local.overwrite === true);
+      entry.recording.exported = true;
+    }
+    await rememberVideoGrant(entry);
+    const value = {
+      recording: entry.recording,
+      path: saved?.relativePath ?? null,
+      ...(saved === undefined
+        ? {}
+        : {
+          byte_size: saved.byteSize,
+          artifacts: [{
+            relativePath: saved.relativePath,
+            size: saved.byteSize,
+            mime: 'video/mp4',
+          }],
+        }),
+    };
+    return entry.recording.state === 'failed' || entry.recording.completeness === 'partial'
+      ? new BskCommandExit(value, 1)
+      : value;
+  });
+
+  const videoSave = video
+    .command('save [recording-id]')
+    .description('save a ready recording to an explicit path')
+    .option('--recording <id>', 'recording id; omit when exactly one matches')
+    .requiredOption('--out <path>', 'MP4 output path')
+    .option('--overwrite', 'replace an existing video file');
+  addAction(runtime, videoSave, 'video save', async (positional, local, client, root) => {
+    const out = asString(local.out, '--out');
+    if (local.overwrite !== true && fs.existsSync(path.resolve(out))) {
+      throw new BskUsageError(`output exists: ${out} (use --overwrite)`);
+    }
+    const entry = await resolveVideoGrant(
+      runtime,
+      client,
+      selectedRecording(positional, local),
+      root.browser,
+    );
+    const status = await runtime.command('videoStatus')(client, {
+      browser: entry.browser,
+      recordingId: entry.recording.recording_id,
+      capability: entry.capability,
+      offset: 0,
+    });
+    entry.recording = status.recording;
+    const saved = await saveVideoGrant(runtime, client, entry, out, local.overwrite === true);
+    entry.recording.exported = true;
+    await rememberVideoGrant(entry);
+    return {
+      recording: entry.recording,
+      path: saved.relativePath,
+      byte_size: saved.byteSize,
+      artifacts: [{
+        relativePath: saved.relativePath,
+        size: saved.byteSize,
+        mime: 'video/mp4',
+      }],
+    };
+  });
+
+  const videoDiscard = video
+    .command('discard [recording-id]')
+    .description('delete a stopped browser copy; local files are unaffected')
+    .option('--recording <id>', 'recording id; omit when exactly one matches');
+  addAction(runtime, videoDiscard, 'video discard', async (positional, local, client, root) => {
+    const entry = await resolveVideoGrant(
+      runtime,
+      client,
+      selectedRecording(positional, local),
+      root.browser,
+    );
+    const recordingId = entry.recording.recording_id;
+    await runtime.command('videoDiscard')(client, {
+      browser: entry.browser,
+      recordingId,
+      capability: entry.capability,
+      offset: 0,
+    });
+    await fs.promises.unlink(videoCachePath(recordingId)).catch(() => undefined);
+    return { recording_id: recordingId, discarded: true };
   });
 
   // ── Session lifecycle ─────────────────────────────────────────────────────
