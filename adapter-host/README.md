@@ -191,13 +191,16 @@ When the site you need is not yet covered, use the `opencli-adapter-author` skil
 | Backend | File | Transport | Notes |
 |---|---|---|---|
 | `opencli` (default) | `src/browser/page.ts` via `OpenCliPage` | BrowserBridge / CDPBridge | Original behavior, byte-identical when the env var is unset |
-| `bsk` | `src/page/cute-page.ts` | `BskClient` → WebSocket relay → bsk extension → `chrome.debugger` | Adds bsk primitives (observe, emulate, cancel, request-help). `tool.wait_ms` / `tool.upload` / `tool.download` are daemon-only and are not supported over the relay. |
+| `bsk` | `src/page/cute-page.ts` | `BskClient` → WebSocket relay → bsk extension → `chrome.debugger` | Adds bsk primitives (observe, emulate, cancel, request-help) plus 0.4.2 cooperation, element waits, drag, extraction, native-dialog recovery and video. `tool.upload` / `tool.download` remain unavailable over remote relay sessions. |
 
-The bsk command layer is also available as a **library** (`import { click, fill, navigate } from './src/bsk/index.js'`) and as a **CLI** (`npx tsx src/bsk-cli.ts --help`, 31 subcommands) — both reach the same implementation in `src/bsk/commands/`. `bsk-cli` speaks bsk natively and is the entry for bsk-series commands; `opencli browser *` keeps its original command surface untouched.
+The bsk command layer is also available as a **library** (`import { click, fill, navigate } from './src/bsk/index.js'`) and as a **CLI** (`npx tsx src/bsk-cli.ts --help`) — both reach the same implementation in `src/bsk/commands/`. `bsk-cli` speaks bsk natively and is the entry for bsk-series commands; `opencli browser *` keeps its original command surface untouched.
 
 `bsk-cli` treats `--session` as a **root** option (`bsk-cli --session s1 click @e3`), and the host injects it via `OPENCLI_BSK_SESSION_ID`. Root options written after the subcommand (`bsk-cli click @e3 --session s1`) are hoisted before parsing, so both orders work. Sessions live in the extension's in-memory `SessionManager`, so they vanish on extension reconnect; when a command fails with `not_found: session <id> unknown`, `bsk-cli` starts the session (`tool.session_start`) once and retries — callers never manage sessions by hand.
 
 `browser.list` is answered **by the gateway**, not forwarded: it is a daemon-level method and the extension does not implement it (forwarding would return `unknown_method`). `session.start` / `session.stop` are daemon-level too, so `bsk-cli session start|stop` use the extension-level `tool.session_start` / `tool.session_stop` instead.
+
+For the 0.4.2 command surface, shared-control semantics, and recovery rules, see
+[`docs/developer/browserskill-0.4.2-adapter.md`](docs/developer/browserskill-0.4.2-adapter.md).
 
 `opencli browser *` requires an explicit `<session>` positional, uses a foreground browser window by default, and keeps that session's tab lease until `opencli browser <session> close` or idle cleanup. Browser-backed adapters use a background adapter window and release one-shot tab leases by default. Interactive adapters can declare `siteSession: 'persistent'` to keep a stable site tab for continuity; pass `--site-session ephemeral` for a one-shot tab.
 
