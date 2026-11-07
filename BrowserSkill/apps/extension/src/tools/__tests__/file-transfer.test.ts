@@ -151,6 +151,11 @@ function uploadCdp(
   const calls: Array<{ method: string; params?: object }> = [];
   let cdpEvent: Parameters<NonNullable<CdpRunner["onEvent"]>>[0] | undefined;
   const send = vi.fn(async (_tabId: number, method: string, params?: object) => {
+    if (
+      method === "Runtime.evaluate" &&
+      (params as { expression?: string })?.expression === "document.visibilityState"
+    )
+      return { result: { value: "visible" } };
     calls.push({ method, params });
     if (
       method === "Runtime.evaluate" &&
@@ -228,7 +233,8 @@ function dropCdp(
     if (method === "DOM.getContentQuads") {
       return { quads: [[10, 20, 210, 20, 210, 120, 10, 120]] };
     }
-    if (method === "DOM.getNodeForLocation") return { backendNodeId: 124 };
+    if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "main" } } };
+    if (method === "DOM.getNodeForLocation") return { backendNodeId: 124, frameId: "main" };
     if (method === "DOM.resolveNode") {
       const id = (params as { backendNodeId?: number }).backendNodeId;
       return { object: { objectId: id === 123 ? "drop-target" : "hit-target" } };
@@ -706,6 +712,11 @@ describe("file transfer tools", () => {
     const send = vi.fn(async (_tabId: number, method: string, params?: object) => {
       if (
         method === "Runtime.evaluate" &&
+        (params as { expression?: string })?.expression === "document.visibilityState"
+      )
+        return { result: { value: "visible" } };
+      if (
+        method === "Runtime.evaluate" &&
         String((params as { expression?: string })?.expression).includes('return "absent"')
       )
         return { result: { value: covered && !passthrough ? "covered" : "clear" } };
@@ -1122,6 +1133,11 @@ describe("file transfer tools", () => {
     const download = fakes.item(50, "https://example.test/export?id=50");
     let suggested: Promise<chrome.downloads.DownloadFilenameSuggestion | undefined> | undefined;
     const send = vi.fn(async (_tabId: number, method: string, params?: object) => {
+      if (
+        method === "Runtime.evaluate" &&
+        (params as { expression?: string })?.expression === "document.visibilityState"
+      )
+        return { result: { value: "visible" } };
       if (method === "Page.getLayoutMetrics")
         return { cssLayoutViewport: { clientWidth: 1280, clientHeight: 720 } };
       if (method === "DOM.getContentQuads") return { quads: [[0, 0, 20, 0, 20, 20, 0, 20]] };
@@ -1161,6 +1177,38 @@ describe("file transfer tools", () => {
       suggested_filename: "report-50.csv",
       browser_path: "/profile/Downloads/BrowserSkill/tr_50/report-50.csv",
     });
+  });
+
+  it.each([
+    "C:\\Users\\tester\\Downloads\\report-60.csv",
+    "C:\\Users\\tester\\Documents\\report-60.csv",
+  ])("rejects a download outside its transfer directory without deleting %s", async (filename) => {
+    const fakes = popupDownloadFakes();
+    const download = fakes.item(60, "https://example.test/export?id=60");
+
+    const result = await captureBrowserDownload({
+      cdp: silentCdp(),
+      target: { tabId: 4 },
+      downloads: fakes.downloads,
+      navigationTargets: fakes.navigationTargets,
+      browserRelativeDir: "BrowserSkill/tr_60",
+      timeoutMs: 1_000,
+      trigger: async (markDispatched) => {
+        markDispatched();
+        fakes.popup(4, download.url);
+        await fakes.offer(download);
+        fakes.finishChanged(download, filename);
+        return { tab_id: 4, x: 10, y: 10 };
+      },
+    });
+
+    expect(result).toMatchObject({
+      code: "cdp_failed",
+      data: { reason: "download_path_mismatch", effect_state: "committed" },
+    });
+    expect(fakes.downloads.removeFile).not.toHaveBeenCalled();
+    expect(fakes.downloads.cancel).not.toHaveBeenCalled();
+    expect(result).not.toMatchObject({ data: { cleanup_state: "failed" } });
   });
 
   it.each([

@@ -14,7 +14,12 @@ import {
   type SessionManager,
 } from "@/session-manager/manager";
 import { normaliseRef } from "@/session-manager/ref-store";
-import type { ConsoleResult, JavaScriptDialogInfo, RpcError } from "@/transport/types";
+import type {
+  ConsoleResult,
+  JavaScriptDialogInfo,
+  PendingJavaScriptDialog,
+  RpcError,
+} from "@/transport/types";
 import { rpcError } from "./errors";
 
 const DEFAULT_BUFFERED_READ_LIMIT = 50;
@@ -56,6 +61,19 @@ export type { DialogCursor };
  * teardown.
  */
 export interface CdpRunner {
+  /** Fence a browser API effect at invocation, after asynchronous ownership checks. */
+  runBrowserMutation?<T>(operation: () => Promise<T>): Promise<T>;
+  /** Only release resources acquired by this request; never restore page/user state. */
+  resourceCleanup?: CdpRunner;
+  /** Validate the observed decision before a tool's own scripted form mutation. */
+  beginDomMutation?(): Promise<void>;
+  /** Shared control validates the live pointer target again after hover. */
+  verifyPointerTarget?(
+    target: { tabId: number; cdpTarget: CdpTarget; backendNodeId: number; frameId?: string },
+    point: { x: number; y: number },
+    /** Intentional displacement from the observed action point, in viewport CSS pixels. */
+    offset?: { x: number; y: number },
+  ): Promise<void>;
   send<T = unknown>(tabId: number, method: string, params?: object): Promise<T>;
   sendToTarget?<T = unknown>(target: CdpTarget, method: string, params?: object): Promise<T>;
   /** Production dispatch boundary; optional for lightweight test runners. */
@@ -66,12 +84,13 @@ export interface CdpRunner {
     guard: CdpDispatchGuard,
   ): Promise<T>;
   detach?(tabId: number, expectedAttachmentId?: string): Promise<void>;
-  getFrameGraph?(tabId: number): Promise<CdpFrameGraph>;
+  getFrameGraph?(tabId: number, signal?: AbortSignal): Promise<CdpFrameGraph>;
   getAttachmentId?(tabId: number): string | undefined;
   ensureAttachedToUrl?(tabId: number, expectedUrl: string | undefined): Promise<void>;
   acquireBackgroundExecution?(sessionId: string, tabId: number): Promise<void>;
   /** Whether this session requests the persistent override, regardless of applied CDP state. */
   ownsBackgroundExecution?(sessionId: string, tabId: number): boolean;
+  releaseBackgroundExecution?(sessionId: string, tabId: number): Promise<void>;
   /** Resend this session's owned override, even when the applied-state cache reports it active. */
   restoreBackgroundExecution?(sessionId: string, tabId: number): Promise<void>;
   trackSessionTab?(sessionId: string, tabId: number): void;
@@ -81,7 +100,21 @@ export interface CdpRunner {
   };
   dialogCursor?(tabId: number): DialogCursor;
   dialogsSince?(tabId: number, cursor: DialogCursor): JavaScriptDialogInfo[];
-  ensureConsoleCapture?(tabId: number): Promise<void>;
+  pendingDialogs?(tabId?: number): PendingJavaScriptDialog[];
+  resolveDialog?(
+    id: string,
+    accept: boolean,
+    text?: string,
+    guard?: Pick<CdpDispatchGuard, "signal" | "onDispatch">,
+  ): Promise<JavaScriptDialogInfo>;
+  onDialogChanged?(
+    handler: (
+      tabId: number,
+      dialog: PendingJavaScriptDialog | null,
+      reason?: "decision_timeout",
+    ) => void,
+  ): { dispose(): void };
+  ensureConsoleCapture?(tabId: number, signal?: AbortSignal): Promise<void>;
   consoleEntriesSince?(
     tabId: number,
     since: number | undefined,
@@ -207,6 +240,10 @@ export async function resolveTargetTab(
   return target;
 }
 
+function isPendingTabRouting(ctx: SessionContext, tabId: number): boolean {
+  return (ctx.pendingRoutingTabs?.has(tabId) ?? false) && !isAgentControlledTab(ctx, tabId);
+}
+
 async function resolveVisibleTargetTab(
   manager: SessionManager,
   ctx: SessionContext,
@@ -250,9 +287,7 @@ async function resolveVisibleTargetTab(
       pendingUrl: tab.pendingUrl,
     };
   }
-  // Default target is the session's bound tab, never Chrome's active tab: a
-  // user switching tabs in the Agent Window must not retarget the agent
-  // (ported from OpenCLI's `TargetLease.preferredTabId`).
+  if (ctx.controlPolicy === "target") return resolveRoutingTargetTab(ctx, api);
   if (ctx.boundTabId === null) return unboundTargetError(ctx);
   let bound: chrome.tabs.Tab | undefined;
   try {
@@ -265,6 +300,25 @@ async function resolveVisibleTargetTab(
     ctx.boundTabId = null;
     return unboundTargetError(ctx);
   }
+  if (isPendingTabRouting(ctx, bound.id)) {
+    // A tab that is still being routed must not become an implicit tool target.
+    const available = await api.query({ windowId: ctx.agentWindowId });
+    bound = available
+      .filter(
+        (tab) =>
+          tab.id !== undefined &&
+          tab.windowId === ctx.agentWindowId &&
+          isAgentControlledTab(ctx, tab.id) &&
+          !isPendingTabRouting(ctx, tab.id),
+      )
+      .sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0))[0];
+    if (!bound || typeof bound.id !== "number" || typeof bound.windowId !== "number") {
+      return {
+        code: "not_found",
+        message: `no controlled tab available in Agent Window ${ctx.agentWindowId}; create or borrow a task tab`,
+      };
+    }
+  }
   const owner = manager.findByWindowId(bound.windowId);
   if (owner && owner.sessionId !== ctx.sessionId) {
     ctx.boundTabId = null;
@@ -276,6 +330,48 @@ async function resolveVisibleTargetTab(
     active: bound.active === true,
     url: bound.url,
     pendingUrl: bound.pendingUrl,
+  };
+}
+
+/** Target-policy sessions follow routing decisions instead of a fixed binding. */
+async function resolveRoutingTargetTab(
+  ctx: SessionContext,
+  api: ChromeTabsApi,
+): Promise<ResolvedTargetTab | RpcError> {
+  const tabs = await api.query({ active: true, windowId: ctx.agentWindowId });
+  let first = tabs.find((tab) => typeof tab.id === "number");
+  if (first?.id !== undefined && isPendingTabRouting(ctx, first.id)) {
+    // External arrivals can become active before Chrome lets us move them.
+    // Prefer the most recently accessed controlled page without activating tabs.
+    const available = await api.query({ windowId: ctx.agentWindowId });
+    first = available
+      .filter(
+        (tab) =>
+          tab.id !== undefined &&
+          tab.windowId === ctx.agentWindowId &&
+          isAgentControlledTab(ctx, tab.id) &&
+          !isPendingTabRouting(ctx, tab.id),
+      )
+      .sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0))[0];
+    if (!first) {
+      return {
+        code: "not_found",
+        message: `no controlled tab available in Agent Window ${ctx.agentWindowId}; create or borrow a task tab`,
+      };
+    }
+  }
+  if (!first || typeof first.id !== "number") {
+    return {
+      code: "not_found",
+      message: `no active tab in Agent Window ${ctx.agentWindowId}`,
+    };
+  }
+  return {
+    tabId: first.id,
+    windowId: ctx.agentWindowId,
+    active: first.active === true,
+    url: first.url,
+    pendingUrl: first.pendingUrl,
   };
 }
 
@@ -381,6 +477,7 @@ export async function resolveCdpAccessibleTargetTab(
   const tabs = await api.query({ windowId: ctx.agentWindowId });
   for (const tab of tabs) {
     if (tab.id === undefined || !isAgentControlledTab(ctx, tab.id)) continue;
+    if (isPendingTabRouting(ctx, tab.id)) continue;
     const candidate = resolvedTargetFromChromeTab(tab, ctx.agentWindowId);
     if (!candidate) continue;
     if (!enforceCdpAccessibleTarget(candidate, toolName)) return candidate;
