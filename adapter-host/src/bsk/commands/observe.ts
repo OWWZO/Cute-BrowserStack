@@ -18,17 +18,37 @@ import type { BskCaller, GetHtmlArgs, ObserveArgs, SnapshotArgs } from './types.
 /** Generic tool IPC budget used by the Rust CLI (`TOOL_IPC_TIMEOUT`). */
 const TOOL_TIMEOUT_MS = 35_000;
 
+function validateSettling(waitStableMs?: number, maxWaitMs?: number): void {
+  if (
+    waitStableMs !== undefined &&
+    (!Number.isInteger(waitStableMs) || waitStableMs < 0 || waitStableMs > 10_000)
+  )
+    throw new BskUsageError('--wait-stable-ms must be in 0..=10000');
+  if (
+    maxWaitMs !== undefined &&
+    (!Number.isInteger(maxWaitMs) || maxWaitMs < 0 || maxWaitMs > 25_000)
+  )
+    throw new BskUsageError('--max-wait-ms must be in 0..=25000');
+  if (maxWaitMs !== undefined && waitStableMs !== undefined && maxWaitMs < waitStableMs)
+    throw new BskUsageError('--max-wait-ms must be at least --wait-stable-ms');
+}
+
 export async function snapshot(client: BskCaller, args: SnapshotArgs): Promise<SnapshotResult> {
+  validateSettling(args.waitStableMs, args.maxWaitMs);
   const params: SnapshotParams = {
     session_id: args.sessionId,
     ...(args.tabId === undefined ? {} : { tab_id: args.tabId }),
     ...(args.maxDepth === undefined ? {} : { max_depth: args.maxDepth }),
     ...(args.maxTokens === undefined ? {} : { max_tokens: args.maxTokens }),
+    ...(args.profile === undefined ? {} : { profile: args.profile }),
+    ...(args.waitStableMs === undefined ? {} : { wait_stable_ms: args.waitStableMs }),
+    ...(args.maxWaitMs === undefined ? {} : { max_wait_ms: args.maxWaitMs }),
   };
   return client.call<SnapshotResult>(METHODS.toolSnapshot, params, { timeoutMs: TOOL_TIMEOUT_MS });
 }
 
 export async function observe(client: BskCaller, args: ObserveArgs): Promise<ObserveResult> {
+  validateSettling(args.waitStableMs, args.maxWaitMs);
   // A continuation may shrink its token budget but must not change how the
   // page was captured (`observe.rs` conflicts_with_all).
   if (
@@ -45,8 +65,11 @@ export async function observe(client: BskCaller, args: ObserveArgs): Promise<Obs
     ...(args.tabId === undefined ? {} : { tab_id: args.tabId }),
     ...(args.maxDepth === undefined ? {} : { max_depth: args.maxDepth }),
     ...(args.maxTokens === undefined ? {} : { max_tokens: args.maxTokens }),
+    ...(args.profile === undefined ? {} : { profile: args.profile }),
     ...(args.debugSurfaces ? { debug_surfaces: true } : {}),
     ...(args.probeHover ? { probe_hover: true } : {}),
+    ...(args.waitStableMs === undefined ? {} : { wait_stable_ms: args.waitStableMs }),
+    ...(args.maxWaitMs === undefined ? {} : { max_wait_ms: args.maxWaitMs }),
   };
   return client.call<ObserveResult>(METHODS.toolObserve, params, { timeoutMs: TOOL_TIMEOUT_MS });
 }

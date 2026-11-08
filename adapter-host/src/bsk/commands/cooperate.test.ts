@@ -18,6 +18,9 @@ describe('cooperate', () => {
       tabId: 7,
       timeoutMs: 5_000,
       maxTokens: 8_000,
+      profile: 'agent',
+      waitStableMs: 200,
+      maxWaitMs: 2_000,
     });
     expect(result.context_id).toBe('ctx-1');
     expect(client.last(METHODS.toolCooperate).params).toEqual({
@@ -27,6 +30,9 @@ describe('cooperate', () => {
       tab_id: 7,
       timeout_ms: 5_000,
       max_tokens: 8_000,
+      profile: 'agent',
+      wait_stable_ms: 200,
+      max_wait_ms: 2_000,
     });
   });
 
@@ -47,6 +53,8 @@ describe('cooperate', () => {
       { sessionId: 's1', action: 'wait' as const, policy: 'target' as const },
       { sessionId: 's1', action: 'wait' as const, timeoutMs: 25_001 },
       { sessionId: 's1', action: 'sync' as const, maxTokens: 0 },
+      { sessionId: 's1', action: 'sync' as const, waitStableMs: -1 },
+      { sessionId: 's1', action: 'sync' as const, maxWaitMs: 100, waitStableMs: 200 },
     ]) {
       await expect(cooperate(client, args)).rejects.toThrow(BskUsageError);
     }

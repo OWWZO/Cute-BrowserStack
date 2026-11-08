@@ -130,9 +130,14 @@ export interface ReloadArgs extends NavigateHistoryArgs {
 
 // ── observe.ts ──────────────────────────────────────────────────────────────
 
+export type SnapshotProfile = 'agent' | 'interactive' | 'full';
+
 export interface SnapshotArgs extends SessionScopedArgs {
   maxDepth?: number;
   maxTokens?: number;
+  profile?: SnapshotProfile;
+  waitStableMs?: number;
+  maxWaitMs?: number;
 }
 
 export interface ObserveArgs extends SessionScopedArgs {
@@ -140,8 +145,11 @@ export interface ObserveArgs extends SessionScopedArgs {
   cursor?: string;
   maxDepth?: number;
   maxTokens?: number;
+  profile?: SnapshotProfile;
   debugSurfaces?: boolean;
   probeHover?: boolean;
+  waitStableMs?: number;
+  maxWaitMs?: number;
 }
 
 export interface GetHtmlArgs extends SessionScopedArgs {
@@ -166,6 +174,7 @@ export interface ScreenshotArgs extends SessionScopedArgs {
   /** Capture at this CSS-pixel size; both must be given together. */
   width?: number;
   height?: number;
+  restoreWindow?: boolean;
 }
 
 export interface ScreenshotFullPageArgs extends SessionScopedArgs, TimeoutArgs {
@@ -260,6 +269,9 @@ export interface CooperateArgs extends SessionScopedArgs, ActionMetadataArgs {
   policy?: ControlPolicy;
   timeoutMs?: number;
   maxTokens?: number;
+  profile?: SnapshotProfile;
+  waitStableMs?: number;
+  maxWaitMs?: number;
 }
 
 export type StepAction =

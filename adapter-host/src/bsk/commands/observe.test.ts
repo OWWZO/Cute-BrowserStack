@@ -8,12 +8,23 @@ import { RecordingCaller } from './test-support.js';
 describe('snapshot / observe / getHtml', () => {
   it('snapshot forwards caps and tab', async () => {
     const client = new RecordingCaller().reply(METHODS.toolSnapshot, {});
-    await snapshot(client, { sessionId: 's1', tabId: 4, maxDepth: 6, maxTokens: 900 });
+    await snapshot(client, {
+      sessionId: 's1',
+      tabId: 4,
+      maxDepth: 6,
+      maxTokens: 900,
+      profile: 'agent',
+      waitStableMs: 200,
+      maxWaitMs: 2_000,
+    });
     expect(client.last(METHODS.toolSnapshot).params).toEqual({
       session_id: 's1',
       tab_id: 4,
       max_depth: 6,
       max_tokens: 900,
+      profile: 'agent',
+      wait_stable_ms: 200,
+      max_wait_ms: 2_000,
     });
   });
 
@@ -25,12 +36,19 @@ describe('snapshot / observe / getHtml', () => {
 
   it('observe forwards probe flags and cursors', async () => {
     const client = new RecordingCaller().reply(METHODS.toolObserve, {});
-    await observe(client, { sessionId: 's1', probeHover: true, debugSurfaces: true, maxTokens: 10 });
+    await observe(client, {
+      sessionId: 's1',
+      probeHover: true,
+      debugSurfaces: true,
+      maxTokens: 10,
+      profile: 'interactive',
+    });
     expect(client.last(METHODS.toolObserve).params).toEqual({
       session_id: 's1',
       max_tokens: 10,
       debug_surfaces: true,
       probe_hover: true,
+      profile: 'interactive',
     });
     await observe(client, { sessionId: 's1', cursor: 'page-2' });
     expect(client.last(METHODS.toolObserve).params).toEqual({
@@ -51,6 +69,18 @@ describe('snapshot / observe / getHtml', () => {
     await expect(
       observe(client, { sessionId: 's1', cursor: 'page-2', maxTokens: 100 }),
     ).resolves.toBeDefined();
+  });
+
+  it('rejects invalid settling bounds locally', async () => {
+    const client = new RecordingCaller();
+    for (const args of [
+      { sessionId: 's1', waitStableMs: -1 },
+      { sessionId: 's1', maxWaitMs: 100, waitStableMs: 200 },
+    ]) {
+      await expect(snapshot(client, args)).rejects.toThrow(/wait/);
+      await expect(observe(client, args)).rejects.toThrow(/wait/);
+    }
+    expect(client.calls).toHaveLength(0);
   });
 
   it('getHtml maps ref and max bytes', async () => {

@@ -101,7 +101,10 @@ export interface CooperationParams {
   action: "enable" | "status" | "sync" | "wait";
   timeout_ms?: number;
   max_tokens?: number;
+  profile?: "agent" | "interactive" | "full";
   control_policy?: "auto" | "strict" | "target";
+  wait_stable_ms?: number;
+  max_wait_ms?: number;
 }
 
 export const COOPERATION_READY = "cooperation.ready";

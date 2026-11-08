@@ -86,6 +86,7 @@ export type RpcErrorReason =
   | "window_resize_constrained"
   | "window_resize_unconfirmed"
   | "window_resize_viewport_unchanged"
+  | "window_minimized"
   | "restricted_tab_url"
   | "cdp_extension_access_denied"
   | "observe_identity_reload_loop"
@@ -425,6 +426,8 @@ export interface ScreenshotParams {
    */
   width?: number;
   height?: number;
+  /** Temporarily restore a minimized Agent Window while capturing. */
+  restore_window?: boolean;
 }
 
 export interface ScreenshotResult {
@@ -477,6 +480,9 @@ export interface SnapshotParams {
   tab_id?: number;
   max_depth?: number;
   max_tokens?: number;
+  profile?: "agent" | "interactive" | "full";
+  wait_stable_ms?: number;
+  max_wait_ms?: number;
 }
 
 export interface SnapshotResult {
@@ -485,6 +491,10 @@ export interface SnapshotResult {
   ref_count: number;
   tab_id: number;
   truncated?: boolean;
+  node_count?: number;
+  tokens_saved?: number;
+  stable?: boolean;
+  waited_ms?: number;
   dialogs?: JavaScriptDialogInfo[];
 }
 

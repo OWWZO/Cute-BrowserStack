@@ -6,6 +6,7 @@ import { SessionManager } from "@/session-manager/manager";
 import type { CdpRunner } from "@/tools/shared";
 import type { BuildVomSceneOptions, VomFrameDocument } from "../observation";
 import {
+  applySnapshotProfile,
   buildFrameVomScene,
   type CdpAxNode,
   captureVomObservation,
@@ -16,6 +17,7 @@ import {
   parsePngDimensions,
   type ScreenshotDeps,
   stripDataUrlPrefix,
+  waitForDomStability,
 } from "../observation";
 import type { CapturedNode, CapturedSceneInput } from "../vom/facts";
 
@@ -70,6 +72,8 @@ function makeScreenshotDeps(
     get?: ScreenshotDeps["tabsApi"]["get"];
     query?: ScreenshotDeps["tabsApi"]["query"];
     captureVisibleTab?: ScreenshotDeps["captureApi"]["captureVisibleTab"];
+    windowApi?: ScreenshotDeps["windowApi"];
+    wait?: ScreenshotDeps["wait"];
   } = {},
 ): ScreenshotDeps {
   const get =
@@ -84,6 +88,8 @@ function makeScreenshotDeps(
     cdp: opts.cdp,
     tabsApi,
     captureApi: { ...tabsApi, captureVisibleTab },
+    ...(opts.windowApi === undefined ? {} : { windowApi: opts.windowApi }),
+    ...(opts.wait === undefined ? {} : { wait: opts.wait }),
   };
 }
 
@@ -121,6 +127,69 @@ describe("parsePngDimensions", () => {
   });
   it("returns null on non-PNG input", () => {
     expect(parsePngDimensions("not-a-png-payload-just-random-base64-text-zzzzzzzzz")).toBeNull();
+  });
+});
+
+describe("applySnapshotProfile", () => {
+  const vom = [
+    "@vom 1",
+    "@view 1000x700",
+    "L1 page",
+    '  paragraph "订单已提交"',
+    '    StaticText "订单已提交"',
+    '  @e1 button "查看订单"',
+    '  @e2 button "' + "x".repeat(300) + '"',
+  ].join("\n");
+
+  it("keeps readable content, removes duplicate StaticText and clips long labels", () => {
+    const result = applySnapshotProfile(vom, "agent");
+
+    expect(result.text).toContain('paragraph "订单已提交"');
+    expect(result.text).not.toContain('StaticText "订单已提交"');
+    expect(result.text).toContain("@e1 button");
+    expect(result.text).toContain("@e2 button");
+    expect(result.text).toContain("...");
+    expect(result.text.length).toBeLessThan(vom.length);
+    expect(result.tokens_saved).toBeGreaterThan(0);
+    expect(result.node_count).toBeGreaterThan(0);
+  });
+
+  it("interactive keeps structure and every ref", () => {
+    const result = applySnapshotProfile(vom, "interactive");
+
+    expect(result.text).toContain("L1 page");
+    expect(result.text).toContain("@e1");
+    expect(result.text).toContain("@e2");
+    expect(result.text).not.toContain('paragraph "订单已提交"');
+  });
+
+  it("full leaves text byte-identical", () => {
+    const result = applySnapshotProfile(vom, "full");
+
+    expect(result.text).toBe(vom);
+    expect(result.tokens_saved).toBe(0);
+  });
+});
+
+describe("waitForDomStability", () => {
+  it("installs a mutation observer, polls outside the page, and cleans up", async () => {
+    let call = 0;
+    const send = vi.fn(async () => {
+      call++;
+      if (call === 2) return { result: { value: { stable: true, waited_ms: 5 } } };
+      return { result: { value: true } };
+    });
+
+    const result = await waitForDomStability(
+      { send } as unknown as CdpRunner,
+      7,
+      5,
+      200,
+    );
+
+    expect(result.stable).toBe(true);
+    expect(result.waited_ms).toBeGreaterThanOrEqual(0);
+    expect(send).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -234,6 +303,130 @@ describe("handleScreenshot", () => {
       }),
     );
     expect(res).toMatchObject({ code: "cdp_failed", message: /captureVisibleTab refused/ });
+  });
+
+  it("temporarily restores a minimized window and minimizes it after capture", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    await sm.start("aa11");
+    let state: "normal" | "minimized" = "minimized";
+    const updates: Array<"normal" | "minimized"> = [];
+    const capture = vi.fn(async () => {
+      expect(state).toBe("normal");
+      return `data:image/png;base64,${TINY_PNG}`;
+    });
+    const res = await handleScreenshot(
+      sm,
+      { session_id: "aa11", tab_id: 9 },
+      makeScreenshotDeps({
+        captureVisibleTab: capture,
+        get: vi.fn(async () => ({ id: 9, windowId: 100, active: true }) as chrome.tabs.Tab),
+        windowApi: {
+          get: vi.fn(async () => ({ state })),
+          update: vi.fn(async (_windowId, info) => {
+            state = info.state === "normal" ? "normal" : "minimized";
+            updates.push(state);
+            return {};
+          }),
+        },
+        wait: async () => {},
+      }),
+    );
+
+    if ("code" in res) throw new Error(`unexpected error: ${JSON.stringify(res)}`);
+    expect(res.image_base64).toBe(TINY_PNG);
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(updates).toEqual(["normal", "minimized"]);
+    expect(state).toBe("minimized");
+  });
+
+  it("restores a minimized window around a CDP element capture", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    const ctx = await sm.start("aa11");
+    ctx.refStore.set("e1", 555, { tabId: 7 });
+    let state: "normal" | "minimized" = "minimized";
+    const { cdp } = makeFakeCdp({
+      "DOM.scrollIntoViewIfNeeded": () => ({}),
+      "DOM.getContentQuads": () => ({ quads: [[0, 0, 50, 0, 50, 50, 0, 50]] }),
+      "Page.captureScreenshot": () => {
+        expect(state).toBe("normal");
+        return { data: TINY_PNG };
+      },
+    });
+    const res = await handleScreenshot(
+      sm,
+      { session_id: "aa11", ref: "@e1", tab_id: 7 },
+      makeScreenshotDeps({
+        cdp,
+        get: vi.fn(async () => ({ id: 7, windowId: 100, active: false }) as chrome.tabs.Tab),
+        windowApi: {
+          get: vi.fn(async () => ({ state })),
+          update: vi.fn(async (_windowId, info) => {
+            state = info.state === "normal" ? "normal" : "minimized";
+            return {};
+          }),
+        },
+        wait: async () => {},
+      }),
+    );
+
+    if ("code" in res) throw new Error(`unexpected error: ${JSON.stringify(res)}`);
+    expect(res.image_base64).toBe(TINY_PNG);
+    expect(state).toBe("minimized");
+  });
+
+  it("returns window_minimized when restoration is disabled", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    await sm.start("aa11");
+    const capture = vi.fn();
+    const update = vi.fn();
+    const res = await handleScreenshot(
+      sm,
+      { session_id: "aa11", tab_id: 9, restore_window: false },
+      makeScreenshotDeps({
+        captureVisibleTab: capture,
+        get: vi.fn(async () => ({ id: 9, windowId: 100, active: true }) as chrome.tabs.Tab),
+        windowApi: {
+          get: vi.fn(async () => ({ state: "minimized" as const })),
+          update,
+        },
+      }),
+    );
+
+    expect(res).toMatchObject({
+      code: "cdp_failed",
+      data: {
+        reason: "window_minimized",
+        effect_state: "none",
+        recovery: "bring_to_front",
+      },
+    });
+    expect(capture).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("reports window_minimized when restoring the window fails", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    await sm.start("aa11");
+    const res = await handleScreenshot(
+      sm,
+      { session_id: "aa11", tab_id: 9 },
+      makeScreenshotDeps({
+        captureVisibleTab: vi.fn(),
+        get: vi.fn(async () => ({ id: 9, windowId: 100, active: true }) as chrome.tabs.Tab),
+        windowApi: {
+          get: vi.fn(async () => ({ state: "minimized" as const })),
+          update: vi.fn(async () => {
+            throw new Error("window update denied");
+          }),
+        },
+      }),
+    );
+
+    expect(res).toMatchObject({
+      code: "cdp_failed",
+      message: /window update denied/,
+      data: { reason: "window_minimized", effect_state: "none" },
+    });
   });
 
   it("falls back to CDP Page.captureScreenshot when captureVisibleTab fails", async () => {

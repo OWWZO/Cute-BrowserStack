@@ -61,6 +61,53 @@ describe('classifyFailure', () => {
     expect(info.hint).toMatch(/observe again/);
   });
 
+  it('uses structured data.reason before the coarse permission_denied fallback', () => {
+    const info = classifyFailure(new BskRpcError({
+      code: 'permission_denied',
+      message: 'This action requires a valid control context',
+      data: {
+        reason: 'control_context_invalid',
+        effect_state: 'none',
+      },
+    }));
+
+    expect(info.class).toBe('retry_after_fix');
+    expect(info.reason).toBe('control_context_invalid');
+    expect(info.hint).toMatch(/cooperate sync/);
+    expect(info.hint).not.toMatch(/tab borrow/);
+  });
+
+  it.each([
+    ['cooperation_sync_required', /cooperate sync/],
+    ['tab_not_borrowed', /tab borrow/],
+    ['borrow_conflict', /borrow conflict/],
+    ['element_not_visible', /Scroll/],
+    ['window_minimized', /Agent Window/],
+  ] as const)('maps %s to a targeted recovery hint', (reason, hint) => {
+    const info = classifyFailure(new BskRpcError({
+      code: 'permission_denied',
+      message: 'request rejected',
+      data: { reason },
+    }));
+
+    expect(info.reason).toBe(reason);
+    expect(info.hint).toMatch(hint);
+  });
+
+  it.each([
+    ['page_navigated_mid_action'],
+    ['effect_unknown'],
+  ] as const)('never marks %s as safe to retry', (reason) => {
+    const info = classifyFailure(new BskRpcError({
+      code: 'cdp_failed',
+      message: 'command failed',
+      data: { reason },
+    }));
+
+    expect(info.class).toBe('unsafe_to_retry');
+    expect(info.reason).toBe(reason);
+  });
+
   it('treats a local usage error as retry-after-fix', () => {
     expect(classifyFailure(new BskUsageError('--session is required')).class).toBe('retry_after_fix');
   });

@@ -221,6 +221,59 @@ function sameMedia(a: Frames, b: Frames): boolean {
   );
 }
 
+function stabilitySignature(frames: Frames): string {
+  return JSON.stringify(
+    [...frames].map(([frameId, frame]) => [
+      frameId,
+      frame.document,
+      frame.revision,
+      frame.structure,
+      frame.busy,
+      frame.pending,
+      frame.scrolling,
+    ]),
+  );
+}
+
+function changeDetails(expected: Frames, current: Frames): Record<string, unknown> {
+  const changedFrames: Array<Record<string, unknown>> = [...expected].flatMap(([frameId, before]) => {
+    const after = current.get(frameId);
+    if (
+      after?.document === before.document &&
+      after.revision === before.revision &&
+      after.structure === before.structure
+    )
+      return [];
+    return [
+      {
+        frame_id: frameId,
+        expected_revision: before.revision,
+        current_revision: after?.revision ?? null,
+        expected_structure: before.structure,
+        current_structure: after?.structure ?? null,
+        document_changed: after?.document !== before.document,
+      },
+    ];
+  });
+  for (const [frameId, after] of current)
+    if (!expected.has(frameId))
+      changedFrames.push({
+        frame_id: frameId,
+        expected_revision: null,
+        current_revision: after.revision,
+        expected_structure: null,
+        current_structure: after.structure,
+        document_changed: false,
+      });
+  const mainBefore = expected.get(0);
+  const mainAfter = current.get(0);
+  return {
+    ...(mainBefore ? { expected_revision: mainBefore.revision } : {}),
+    ...(mainAfter ? { current_revision: mainAfter.revision } : {}),
+    ...(changedFrames.length ? { changed_frames: changedFrames } : {}),
+  };
+}
+
 function failure(message: string, effect: "none" | "unknown" = "none"): RpcError {
   return {
     code: "permission_denied",
@@ -675,6 +728,35 @@ export class CooperationController implements ControlAuthority {
         code: "invalid_params",
         message: "control_policy must be auto, strict or target on sync/enable",
       };
+    if (
+      params.wait_stable_ms !== undefined &&
+      (!Number.isInteger(params.wait_stable_ms) ||
+        params.wait_stable_ms < 0 ||
+        params.wait_stable_ms > 10_000)
+    )
+      return {
+        code: "invalid_params",
+        message: "wait_stable_ms must be an integer in 0..=10000",
+      };
+    if (
+      params.max_wait_ms !== undefined &&
+      (!Number.isInteger(params.max_wait_ms) ||
+        params.max_wait_ms < 0 ||
+        params.max_wait_ms > 25_000)
+    )
+      return {
+        code: "invalid_params",
+        message: "max_wait_ms must be an integer in 0..=25000",
+      };
+    if (
+      params.wait_stable_ms !== undefined &&
+      params.max_wait_ms !== undefined &&
+      params.max_wait_ms < params.wait_stable_ms
+    )
+      return {
+        code: "invalid_params",
+        message: "max_wait_ms must be at least wait_stable_ms",
+      };
     const requestedPolicy =
       params.control_policy === "auto"
         ? (session.controlPolicy ?? "target")
@@ -715,6 +797,50 @@ export class CooperationController implements ControlAuthority {
         }
       };
       await refresh();
+      let stability = { stable: true, waited_ms: 0 };
+      if (params.action === "sync" && (params.wait_stable_ms ?? 0) > 0) {
+        const stableMs = params.wait_stable_ms!;
+        const maxWaitMs = params.max_wait_ms ?? Math.max(2_000, stableMs);
+        const startedAt = Date.now();
+        let settledSince = startedAt;
+        let signature = stabilitySignature(state.frames);
+        while (true) {
+          if (signal.aborted) throw signal.reason;
+          const remaining = maxWaitMs - (Date.now() - startedAt);
+          if (remaining <= 0) {
+            stability = { stable: false, waited_ms: Date.now() - startedAt };
+            break;
+          }
+          await new Promise<void>((resolve, reject) => {
+            const abort = () => {
+              clearTimeout(timer);
+              reject(signal.reason);
+            };
+            const timer = setTimeout(() => {
+              signal.removeEventListener("abort", abort);
+              resolve();
+            }, Math.min(50, remaining));
+            signal.addEventListener("abort", abort, { once: true });
+            if (signal.aborted) abort();
+          });
+          await refresh();
+          const now = Date.now();
+          const next = stabilitySignature(state.frames);
+          if (
+            next !== signature ||
+            state.unavailable ||
+            state.held ||
+            this.humanActive(state)
+          ) {
+            signature = next;
+            settledSince = now;
+          }
+          if (now - settledSince >= stableMs) {
+            stability = { stable: true, waited_ms: now - startedAt };
+            break;
+          }
+        }
+      }
       if (params.action === "wait") {
         const timeout = Math.min(Math.max(params.timeout_ms ?? 15000, 0), 25000);
         const deadline = this.now() + timeout;
@@ -799,7 +925,12 @@ export class CooperationController implements ControlAuthority {
           ? undefined
           : await handleSnapshot(
               this.deps.sessions,
-              { session_id: params.session_id, tab_id: state.tabId, max_tokens: params.max_tokens },
+              {
+                session_id: params.session_id,
+                tab_id: state.tabId,
+                max_tokens: params.max_tokens,
+                profile: params.profile,
+              },
               {
                 cdp: guardedRunner(cdp),
                 tabsApi: chromeTabsApi,
@@ -877,6 +1008,7 @@ export class CooperationController implements ControlAuthority {
           control_policy: session.controlPolicy ?? "strict",
           ...(state.frameGaps.length ? { frame_gaps: state.frameGaps } : {}),
           ...(targetPolicy ? { observation_id: context.observationId } : {}),
+          ...stability,
           kind: delta
             ? sameFrames(baseline.frames, after, "revision")
               ? "unchanged"
@@ -1329,6 +1461,10 @@ export class CooperationController implements ControlAuthority {
         data: {
           ...issue.data,
           effect_state: effect,
+          ...(context &&
+          (controlReason === "document_changed" || controlReason === "control_context_invalid")
+            ? changeDetails(context.frames, state.frames)
+            : {}),
           ...(effect === "unknown"
             ? {
                 recovery:
@@ -1411,7 +1547,10 @@ export class CooperationController implements ControlAuthority {
             "The strict observation changed before this action",
             "observation",
             "Synchronize and reconsider this untargeted action, or use a DOM target with explicit business preconditions.",
-            { observation_id: context.observationId },
+            {
+              observation_id: context.observationId,
+              ...changeDetails(context.frames, state.frames),
+            },
           );
           return;
         }

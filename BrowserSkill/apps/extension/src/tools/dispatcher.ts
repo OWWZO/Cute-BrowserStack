@@ -92,6 +92,7 @@ import {
 import { handleNetwork, type NetworkCdpRunner } from "./network";
 import {
   type CdpRunner,
+  chromeScreenshotWindowApi,
   chromeTabsCaptureApi,
   handleGetHtml,
   handleObserve,
@@ -926,7 +927,12 @@ export class ToolDispatcher {
           this.sessions,
           req.params as ScreenshotParams,
           cdp
-            ? { cdp, tabsApi: chromeTabsCaptureApi, captureApi: chromeTabsCaptureApi }
+            ? {
+                cdp,
+                tabsApi: chromeTabsCaptureApi,
+                captureApi: chromeTabsCaptureApi,
+                windowApi: chromeScreenshotWindowApi,
+              }
             : undefined,
           signal,
         );

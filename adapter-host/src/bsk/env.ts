@@ -17,6 +17,15 @@ export const BSK_TRANSPORT_ENV = 'OPENCLI_BSK_TRANSPORT';
 /** Local daemon home directory (`~/.bsk` by default). */
 export const BSK_HOME_ENV = 'BSK_HOME';
 
+/** Output format selector: `auto`, `text`, or `json`. */
+export const BSK_OUTPUT_FORMAT_ENV = 'BSK_OUTPUT_FORMAT';
+
+/** Force machine-readable output for agent-hosted invocations. */
+export const BSK_AGENT_MODE_ENV = 'BSK_AGENT_MODE';
+
+/** Default snapshot profile for observation-generating commands. */
+export const BSK_SNAPSHOT_PROFILE_ENV = 'BSK_SNAPSHOT_PROFILE';
+
 /** Legacy Cute relay variable (HTTP base URL; WebSocket only as fallback). */
 export const LEGACY_RELAY_URL_ENV = 'OPENCLI_RELAY_URL';
 

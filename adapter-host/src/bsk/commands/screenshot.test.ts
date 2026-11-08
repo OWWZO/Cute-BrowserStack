@@ -24,6 +24,15 @@ describe('screenshot', () => {
     });
   });
 
+  it('maps the window restoration opt-out', async () => {
+    const client = new RecordingCaller().reply(METHODS.toolScreenshot, {});
+    await screenshot(client, { sessionId: 's1', restoreWindow: false });
+    expect(client.last(METHODS.toolScreenshot).params).toEqual({
+      session_id: 's1',
+      restore_window: false,
+    });
+  });
+
   it('full page defaults to a 2m budget with IPC slack', async () => {
     const client = new RecordingCaller().reply(METHODS.toolScreenshotFullPage, {});
     await screenshotFullPage(client, { sessionId: 's1', scope: 'current' });

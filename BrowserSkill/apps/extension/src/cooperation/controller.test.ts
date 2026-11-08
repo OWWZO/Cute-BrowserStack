@@ -96,9 +96,12 @@ async function fixture(options: { url?: string; sync?: boolean } = {}) {
   });
   const abort = new AbortController();
   const signal = abort.signal;
-  const command = (action: "enable" | "sync" | "wait" | "status") =>
+  const command = (
+    action: "enable" | "sync" | "wait" | "status",
+    extra: Record<string, unknown> = {},
+  ) =>
     controller.command(
-      { session_id: "shared", tab_id: 7, action, timeout_ms: 0 },
+      { session_id: "shared", tab_id: 7, action, timeout_ms: 0, ...extra },
       cdp,
       signal,
     ) as Promise<Record<string, any>>;
@@ -457,6 +460,16 @@ describe("shared-tab dispatch fences", () => {
     f.change({ document: "doc-b", structure: 1 });
     expect(await f.command("sync")).toMatchObject({ kind: "baseline", history_complete: false });
     expect(handleSnapshot).toHaveBeenCalledTimes(2);
+  });
+  it("reports settling metadata and validates its bounds", async () => {
+    const f = await fixture();
+    expect(await f.command("sync", { wait_stable_ms: 0 })).toMatchObject({
+      stable: true,
+      waited_ms: 0,
+    });
+    expect(
+      await f.command("sync", { wait_stable_ms: 200, max_wait_ms: 100 }),
+    ).toMatchObject({ code: "invalid_params" });
   });
   it("retains collected human activity across navigation and does not mix document sequences", async () => {
     const f = await fixture();

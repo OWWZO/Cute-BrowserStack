@@ -132,6 +132,8 @@ export type FailureClass =
 export interface FailureInfo {
   class: FailureClass;
   hint: string;
+  /** Structured extension-side reason when the response provided one. */
+  reason?: string;
 }
 
 const INSPECT_FIRST =
@@ -246,12 +248,65 @@ const FALLBACK: FailureInfo = {
   hint: 'Retrying the same command is unlikely to help.',
 };
 
+const REASON_RULES: Readonly<Record<string, FailureInfo>> = {
+  cooperation_sync_required: {
+    class: 'retry_after_fix',
+    hint: 'Run cooperate sync again before retrying this action.',
+  },
+  control_context_invalid: {
+    class: 'retry_after_fix',
+    hint: 'Run cooperate sync again, then retry this action.',
+  },
+  observation_required: {
+    class: 'retry_after_fix',
+    hint: 'Pass the observation_id returned by cooperate sync.',
+  },
+  observation_changed: {
+    class: 'retry_after_fix',
+    hint: 'The page changed. Run cooperate sync again and re-observe before retrying.',
+  },
+  document_changed: {
+    class: 'retry_after_fix',
+    hint: 'The document changed. Run cooperate sync again before retrying.',
+  },
+  tab_not_borrowed: {
+    class: 'retry_after_fix',
+    hint: 'Borrow the target tab with tab borrow before retrying.',
+  },
+  borrow_conflict: {
+    class: 'retry_after_fix',
+    hint: 'Resolve the tab borrow conflict before retrying.',
+  },
+  element_not_visible: {
+    class: 'retry_after_fix',
+    hint: 'Scroll the element into view or observe again to get a fresh ref.',
+  },
+  window_minimized: {
+    class: 'retry_after_fix',
+    hint: 'Restore the Agent Window before capturing, or allow the CLI to restore it.',
+  },
+  page_navigated_mid_action: {
+    class: 'unsafe_to_retry',
+    hint: `The page navigated while the command was running. ${INSPECT_FIRST}`,
+  },
+  effect_unknown: {
+    class: 'unsafe_to_retry',
+    hint: `The command effect is unknown. ${INSPECT_FIRST}`,
+  },
+};
+
+function structuredReason(error: BskRpcError): string | undefined {
+  if (typeof error.data !== 'object' || error.data === null) return undefined;
+  const reason = (error.data as Record<string, unknown>).reason;
+  return typeof reason === 'string' && reason.length > 0 ? reason : undefined;
+}
+
 /**
  * Classify a failure by retry safety.
  *
- * Matching is on `(code, message)` because the extension has no dedicated
- * "retry safety" field. Unknown shapes fall back to `fatal` on purpose: it is
- * better to make an agent inspect the page than to invite a duplicate write.
+ * Structured `data.reason` wins over broker-level code/message matching.
+ * Unknown shapes fall back to `fatal` on purpose: it is better to make an
+ * agent inspect the page than to invite a duplicate write.
  */
 export function classifyFailure(error: unknown): FailureInfo {
   if (!(error instanceof BskRpcError)) {
@@ -263,8 +318,12 @@ export function classifyFailure(error: unknown): FailureInfo {
     }
     return FALLBACK;
   }
+  const reason = structuredReason(error);
+  if (reason !== undefined && REASON_RULES[reason] !== undefined) {
+    return { ...REASON_RULES[reason], reason };
+  }
   for (const rule of RULES) {
     if (rule.test(error.code, error.message)) return rule.info;
   }
-  return FALLBACK;
+  return reason === undefined ? FALLBACK : { ...FALLBACK, reason };
 }

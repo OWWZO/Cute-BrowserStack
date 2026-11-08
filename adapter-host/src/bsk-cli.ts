@@ -33,7 +33,7 @@ import {
   validateVideoChunk,
 } from './bsk/commands/video.js';
 import { validateScreenshotChunk } from './bsk/commands/screenshot.js';
-import type { BskCaller } from './bsk/commands/types.js';
+import type { BskCaller, SnapshotProfile } from './bsk/commands/types.js';
 import {
   parseDurationMs,
   parseExpectations,
@@ -42,8 +42,14 @@ import {
   withActionMetadata,
 } from './bsk/commands/args.js';
 import { BskRpcError, BskUsageError, classifyFailure } from './bsk/errors.js';
-import { BSK_HOME_ENV, BSK_TRANSPORT_ENV } from './bsk/env.js';
-import { discoverLocalDaemon } from './bsk/local/discovery.js';
+import {
+  BSK_AGENT_MODE_ENV,
+  BSK_HOME_ENV,
+  BSK_OUTPUT_FORMAT_ENV,
+  BSK_SNAPSHOT_PROFILE_ENV,
+  BSK_TRANSPORT_ENV,
+} from './bsk/env.js';
+import { discoverLocalDaemon, resolveBskHome } from './bsk/local/discovery.js';
 import { LocalIpcClient } from './bsk/local/local-ipc-client.js';
 import type {
   ActionExpectation,
@@ -66,6 +72,7 @@ export type BskCliClient = BskCaller & {
 };
 
 export type BskCliTransport = 'remote' | 'local';
+export type BskOutputFormat = 'auto' | 'text' | 'json';
 
 export interface BskCliClientFactoryOptions {
   transport?: BskCliTransport;
@@ -176,6 +183,12 @@ interface RootOptions {
   observation?: string;
   dependsOn?: string[];
   expect?: ActionExpectation[];
+  format: BskOutputFormat;
+  formatSource: 'cli' | 'env';
+  outputFormat?: 'text' | 'json';
+  focus?: boolean;
+  focusSource?: 'cli' | 'env';
+  foreground?: boolean;
   json?: boolean;
 }
 
@@ -219,6 +232,59 @@ function parseTransport(value: unknown): BskCliTransport {
   throw new BskUsageError(`--transport must be "remote" or "local" (got ${String(value)})`);
 }
 
+function parseOutputFormat(value: unknown): BskOutputFormat {
+  if (value === undefined || value === null || value === '') return 'auto';
+  if (value === 'auto' || value === 'text' || value === 'json') return value;
+  throw new BskUsageError(
+    `--format must be "auto", "text", or "json" (got ${String(value)})`,
+  );
+}
+
+function defaultSnapshotProfile(): SnapshotProfile {
+  const value = process.env[BSK_SNAPSHOT_PROFILE_ENV];
+  return value === 'agent' || value === 'interactive' || value === 'full' ? value : 'full';
+}
+
+function addSnapshotProfileOption(command: Command): void {
+  command.addOption(
+    new CommanderOption('--profile <profile>', 'agent, interactive, or full VOM detail')
+      .choices(['agent', 'interactive', 'full'])
+      .default(defaultSnapshotProfile()),
+  );
+}
+
+function addSettlingOptions(command: Command): void {
+  command
+    .option(
+      '--wait-stable-ms <n>',
+      'quiet DOM window before capture or synchronization',
+      (value: string) => parseNonNegativeInteger(value, '--wait-stable-ms'),
+      200,
+    )
+    .option(
+      '--max-wait-ms <n>',
+      'maximum settling wait',
+      (value: string) => parseNonNegativeInteger(value, '--max-wait-ms'),
+      2000,
+    );
+}
+
+function streamIsTTY(stream: BskCliOutput): boolean {
+  return (stream as BskCliOutput & { isTTY?: boolean }).isTTY === true;
+}
+
+function resolveOutputFormat(root: RootOptions, stdout: BskCliOutput): 'text' | 'json' {
+  if (process.env[BSK_AGENT_MODE_ENV] === '1') return 'json';
+  if (root.json) {
+    if (root.formatSource === 'cli' && root.format !== 'auto' && root.format !== 'json') {
+      throw new BskUsageError('--json conflicts with --format text');
+    }
+    return 'json';
+  }
+  if (root.format === 'auto') return streamIsTTY(stdout) ? 'text' : 'json';
+  return root.format;
+}
+
 function parseFiniteNumber(value: string, label: string): number {
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) {
@@ -233,6 +299,12 @@ function parsePositiveInteger(value: string, label: string): number {
   } catch (error) {
     throw new InvalidArgumentError(error instanceof Error ? error.message : String(error));
   }
+}
+
+function parseNonNegativeInteger(value: string, label: string): number {
+  const parsed = parseInteger(value, label);
+  if (parsed < 0) throw new InvalidArgumentError(`${label} must be a non-negative integer`);
+  return parsed;
 }
 
 function parseTimeout(value: string): number {
@@ -305,6 +377,11 @@ function readRootOptions(command: Command): RootOptions {
     observation: typeof values.observation === 'string' ? values.observation : undefined,
     dependsOn: Array.isArray(values.dependsOn) ? values.dependsOn as string[] : undefined,
     expect: Array.isArray(values.expect) ? values.expect as ActionExpectation[] : undefined,
+    format: parseOutputFormat(values.format),
+    formatSource: root.getOptionValueSource('format') === 'cli' ? 'cli' : 'env',
+    focus: typeof values.focus === 'boolean' ? values.focus : undefined,
+    focusSource: root.getOptionValueSource('focus') === 'cli' ? 'cli' : undefined,
+    foreground: values.foreground === true,
     json: values.json === true,
   };
 }
@@ -350,6 +427,10 @@ const ROOT_OPTION_ARITY: Record<string, number> = {
   '--expect': 1,
   '--depends-on': 1,
   '--relay': 1,
+  '--format': 1,
+  '--focus': 0,
+  '--no-focus': 0,
+  '--foreground': 0,
   '--json': 0,
 };
 
@@ -363,8 +444,19 @@ const ROOT_OPTION_ARITY: Record<string, number> = {
 export function hoistRootOptions(argv: readonly string[]): string[] {
   const hoisted: string[] = [];
   const rest: string[] = [];
+  let topLevelCommand: string | undefined;
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
+    if (topLevelCommand === undefined && !token.startsWith('-')) {
+      topLevelCommand = token;
+    }
+    // `extract --format csv|json` belongs to the extract command. A global
+    // output format for extract must be written before the command name.
+    if (token === '--format' && topLevelCommand === 'extract') {
+      rest.push(token, ...(argv[index + 1] === undefined ? [] : [argv[index + 1]]));
+      index += argv[index + 1] === undefined ? 0 : 1;
+      continue;
+    }
     const arity = ROOT_OPTION_ARITY[token];
     if (arity === undefined) {
       rest.push(token);
@@ -532,15 +624,22 @@ function humanLine(label: string, result: unknown, sessionId?: string): string {
   for (const key of [
     'session_id',
     'tab_id',
+    'browser_instance_id',
+    'agent_window_id',
     'url',
     'final_url',
     'reached',
     'outcome',
     'waited_ms',
     'count',
+    'ref_count',
+    'truncated',
   ]) {
     const value = record[key];
-    if (value !== undefined && (typeof value === 'string' || typeof value === 'number')) {
+    if (
+      value !== undefined
+      && (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean')
+    ) {
       fields.push(`${key}=${value}`);
     }
   }
@@ -550,6 +649,177 @@ function humanLine(label: string, result: unknown, sessionId?: string): string {
     fields.unshift(`session_id=${sessionId}`);
   }
   return fields.length > 0 ? `${label} ok ${fields.join(' ')}` : `${label} ok`;
+}
+
+function objectRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function appendScalar(
+  fields: string[],
+  key: string,
+  value: unknown,
+): void {
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    fields.push(`${key}=${value}`);
+  }
+}
+
+function renderObservationResult(
+  label: string,
+  record: Record<string, unknown>,
+  sessionId?: string,
+): string | undefined {
+  const observation = objectRecord(record.observation);
+  const text = typeof record.text === 'string'
+    ? record.text
+    : typeof observation?.text === 'string'
+      ? observation.text
+      : undefined;
+  if (text === undefined) return undefined;
+
+  const fields: string[] = [];
+  if (sessionId && record.session_id === undefined) fields.push(`session_id=${sessionId}`);
+  for (const [key, value] of [
+    ['session_id', record.session_id],
+    ['tab_id', record.tab_id ?? observation?.tab_id],
+    ['context_id', record.context_id],
+    ['observation_id', record.observation_id ?? observation?.observation_id],
+    ['ref_count', record.ref_count ?? observation?.ref_count],
+    ['node_count', record.node_count ?? observation?.node_count],
+    ['tokens_saved', record.tokens_saved ?? observation?.tokens_saved],
+    ['truncated', record.truncated ?? observation?.truncated],
+    ['next_cursor', record.next_cursor ?? observation?.next_cursor],
+    ['stable', record.stable],
+    ['waited_ms', record.waited_ms],
+  ] as const) {
+    appendScalar(fields, key, value);
+  }
+  return `${label} ok${fields.length === 0 ? '' : ` ${fields.join(' ')}`}\n${text}`;
+}
+
+function renderSessionList(record: Record<string, unknown>): string | undefined {
+  if (!Array.isArray(record.sessions)) return undefined;
+  const lines = [`session list ok count=${record.sessions.length}`];
+  for (const value of record.sessions) {
+    const session = objectRecord(value);
+    if (session === undefined) continue;
+    const fields: string[] = [];
+    for (const key of ['session_id', 'browser_instance_id', 'agent_window_id', 'created_at_ms']) {
+      appendScalar(fields, key, session[key]);
+    }
+    lines.push(`- ${fields.join(' ')}`);
+  }
+  return lines.join('\n');
+}
+
+function renderBrowserList(record: Record<string, unknown>): string | undefined {
+  if (!Array.isArray(record.browsers)) return undefined;
+  const lines = [`browsers ok count=${record.browsers.length}`];
+  for (const value of record.browsers) {
+    const browser = objectRecord(value);
+    if (browser === undefined) continue;
+    const fields: string[] = [];
+    for (const [key, fieldValue] of [
+      ['instance_id', browser.instance_id],
+      ['browser', browser.browser_name],
+      ['version', browser.browser_version],
+      ['extension_version', browser.extension_version],
+      ['protocol', browser.extension_protocol_version],
+      ['sessions', browser.session_count],
+      ['version_skew', browser.version_skew],
+      ['unresponsive', browser.unresponsive],
+    ] as const) {
+      appendScalar(fields, key, fieldValue);
+    }
+    lines.push(`- ${fields.join(' ')}`);
+  }
+  return lines.join('\n');
+}
+
+function renderStatus(record: Record<string, unknown>): string | undefined {
+  if (record.daemon_version === undefined && !Array.isArray(record.browsers)) return undefined;
+  const fields: string[] = [];
+  for (const key of ['daemon_version', 'protocol_version', 'pid', 'uptime_secs']) {
+    appendScalar(fields, key, record[key]);
+  }
+  const lines = [`status ok${fields.length === 0 ? '' : ` ${fields.join(' ')}`}`];
+  const browsers = renderBrowserList(record);
+  if (browsers !== undefined) lines.push(...browsers.split('\n').slice(1));
+  const sessions = renderSessionList(record);
+  if (sessions !== undefined) lines.push(...sessions.split('\n').slice(1));
+  return lines.join('\n');
+}
+
+function renderCapabilities(record: Record<string, unknown>): string | undefined {
+  const commands = objectRecord(record.commands);
+  if (commands === undefined) return undefined;
+  const unsupported = Object.entries(commands)
+    .filter(([, enabled]) => enabled === false)
+    .map(([name]) => name);
+  const fields: string[] = [];
+  for (const key of ['transport', 'daemon_version', 'extension_protocol']) {
+    appendScalar(fields, key, record[key]);
+  }
+  return `capabilities ok${fields.length === 0 ? '' : ` ${fields.join(' ')}`}`
+    + ` unsupported=${unsupported.length === 0 ? 'none' : unsupported.join(',')}`;
+}
+
+function renderDoctor(record: Record<string, unknown>): string | undefined {
+  if (typeof record.transport !== 'string') return undefined;
+  const fields: string[] = [];
+  for (const key of [
+    'transport',
+    'healthy',
+    'node_version',
+    'cli_path',
+    'bsk_home',
+    'daemon_pid',
+    'daemon_version',
+    'extension_version',
+    'extension_protocol',
+    'uptime_secs',
+    'browser_count',
+    'session_count',
+  ]) {
+    appendScalar(fields, key, record[key]);
+  }
+  const lines = [`doctor ok${fields.length === 0 ? '' : ` ${fields.join(' ')}`}`];
+  if (Array.isArray(record.warnings))
+    for (const warning of record.warnings) lines.push(`- warning: ${String(warning)}`);
+  return lines.join('\n');
+}
+
+function renderHumanResult(label: string, result: unknown, sessionId?: string): string {
+  if (typeof result !== 'object' || result === null) return humanLine(label, result, sessionId);
+  const record = result as Record<string, unknown>;
+  if (label === 'snapshot' || label === 'observe' || label === 'cooperate') {
+    const rendered = renderObservationResult(label, record, sessionId);
+    if (rendered !== undefined) return rendered;
+  }
+  if (label === 'session list') {
+    const rendered = renderSessionList(record);
+    if (rendered !== undefined) return rendered;
+  }
+  if (label === 'browsers') {
+    const rendered = renderBrowserList(record);
+    if (rendered !== undefined) return rendered;
+  }
+  if (label === 'status') {
+    const rendered = renderStatus(record);
+    if (rendered !== undefined) return rendered;
+  }
+  if (label === 'capabilities') {
+    const rendered = renderCapabilities(record);
+    if (rendered !== undefined) return rendered;
+  }
+  if (label === 'doctor') {
+    const rendered = renderDoctor(record);
+    if (rendered !== undefined) return rendered;
+  }
+  return humanLine(label, result, sessionId);
 }
 
 function errorText(error: unknown): string {
@@ -569,16 +839,19 @@ function errorText(error: unknown): string {
  * repeat a write that already applied.
  */
 function formatFailure(error: unknown): string {
-  const { class: retry, hint } = classifyFailure(error);
-  return `Error: ${errorText(error)}\nHint: ${hint}\nRetry: ${retry}\n`;
+  const { class: retry, hint, reason } = classifyFailure(error);
+  const reasonPrefix = reason === undefined ? '' : `[reason=${reason}] `;
+  return `Error: ${errorText(error)}\nHint: ${reasonPrefix}${hint}\nRetry: ${retry}\n`;
 }
 
 /** Structured counterpart of {@link formatFailure} for `--json` callers. */
 function failureEnvelope(error: unknown): Record<string, unknown> {
-  const { class: retry, hint } = classifyFailure(error);
+  const { class: retry, hint, reason } = classifyFailure(error);
+  const rpc = error instanceof BskRpcError ? error.toJSON() : undefined;
   return {
-    ...(error instanceof BskRpcError ? { code: error.code } : {}),
+    ...rpc,
     message: error instanceof BskRpcError ? error.message : errorText(error),
+    ...(reason === undefined ? {} : { reason }),
     retry,
     hint,
   };
@@ -595,6 +868,42 @@ function isUnknownSessionError(error: unknown): boolean {
   return error instanceof BskRpcError
     && error.code === 'not_found'
     && /session .* unknown/.test(error.message);
+}
+
+const CONTEXT_RECOVERY_COMMANDS = new Set([
+  'snapshot',
+  'observe',
+  'get-html',
+  'status',
+  'browsers',
+  'navigate-back',
+  'navigate-forward',
+  'reload',
+  'wheel',
+  'scroll-to',
+]);
+
+const CONTEXT_RECOVERY_REASONS = new Set([
+  'cooperation_sync_required',
+  'control_context_invalid',
+  'observation_required',
+  'observation_changed',
+  'document_changed',
+]);
+
+function errorData(error: unknown): Record<string, unknown> | undefined {
+  if (!(error instanceof BskRpcError)) return undefined;
+  return typeof error.data === 'object' && error.data !== null
+    ? error.data as Record<string, unknown>
+    : undefined;
+}
+
+function isSafeContextRecovery(label: string, error: unknown): boolean {
+  if (!CONTEXT_RECOVERY_COMMANDS.has(label)) return false;
+  const data = errorData(error);
+  return data?.effect_state === 'none'
+    && typeof data.reason === 'string'
+    && CONTEXT_RECOVERY_REASONS.has(data.reason);
 }
 
 /**
@@ -726,15 +1035,14 @@ class BskCliRuntime {
     signal: AbortSignal,
     root: RootOptions,
   ): BskCaller {
-    const actionMetadata = {
-      contextId: root.context,
-      observationId: root.observation,
-      dependsOn: root.dependsOn,
-      expect: root.expect,
-    };
     return {
       call: <T = unknown>(method: Parameters<BskCaller['call']>[0], params?: unknown, options?: BskCallOptions) =>
-        client.call<T>(method, withActionMetadata(params, actionMetadata), { ...options, signal }),
+        client.call<T>(method, withActionMetadata(params, {
+          contextId: root.context,
+          observationId: root.observation,
+          dependsOn: root.dependsOn,
+          expect: root.expect,
+        }), { ...options, signal }),
       cancel: (rpcId: string) => client.cancel(rpcId),
     };
   }
@@ -772,6 +1080,7 @@ class BskCliRuntime {
     handler: (client: BskCaller, root: RootOptions) => Promise<unknown>,
   ): Promise<unknown> {
     const root = readRootOptions(command);
+    root.outputFormat = resolveOutputFormat(root, this.stdout);
     const controller = new AbortController();
     this.activeController = controller;
     const onSigint = (): void => {
@@ -786,7 +1095,13 @@ class BskCliRuntime {
         throw new BskRpcError({ code: 'cancelled', message: 'interrupted by SIGINT' });
       }
       const caller = this.abortableCaller(client, controller.signal, root);
-      let result = await this.runWithSessionRecovery(handler, caller, root, controller.signal);
+      let result = await this.runWithContextRecovery(
+        label,
+        handler,
+        caller,
+        root,
+        controller.signal,
+      );
       if (controller.signal.aborted) {
         throw new BskRpcError({ code: 'cancelled', message: 'interrupted by SIGINT' });
       }
@@ -795,10 +1110,10 @@ class BskCliRuntime {
         result = result.value;
       }
       if (result !== SUPPRESS_OUTPUT) {
-        if (root.json) {
+        if (root.outputFormat === 'json') {
           this.writeOut(`${JSON.stringify(result, null, 2)}\n`);
         } else {
-          this.writeOut(`${humanLine(label, result, root.session?.trim())}\n`);
+          this.writeOut(`${renderHumanResult(label, result, root.session?.trim())}\n`);
         }
       }
       return result;
@@ -806,6 +1121,28 @@ class BskCliRuntime {
       process.removeListener('SIGINT', onSigint);
       if (this.activeController === controller) this.activeController = undefined;
     }
+  }
+
+  async executeOffline(
+    command: Command,
+    label: string,
+    handler: (root: RootOptions) => Promise<unknown>,
+  ): Promise<unknown> {
+    const root = readRootOptions(command);
+    root.outputFormat = resolveOutputFormat(root, this.stdout);
+    let result = await handler(root);
+    if (isBskCommandExit(result)) {
+      this.resultExitCode = result.exitCode;
+      result = result.value;
+    }
+    if (result !== SUPPRESS_OUTPUT) {
+      if (root.outputFormat === 'json') {
+        this.writeOut(`${JSON.stringify(result, null, 2)}\n`);
+      } else {
+        this.writeOut(`${renderHumanResult(label, result, root.session?.trim())}\n`);
+      }
+    }
+    return result;
   }
 
   /**
@@ -841,6 +1178,47 @@ class BskCliRuntime {
         signal,
       );
       return this.waitForAbortable(handler(caller, root), signal);
+    }
+  }
+
+  /**
+   * Re-synchronize a passive or reversible action once when the extension
+   * explicitly says no effect was applied and the failure is context-related.
+   * Writes and unknown effects are never retried automatically.
+   */
+  private async runWithContextRecovery(
+    label: string,
+    handler: (client: BskCaller, root: RootOptions) => Promise<unknown>,
+    caller: BskCaller,
+    root: RootOptions,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    try {
+      return await this.runWithSessionRecovery(handler, caller, root, signal);
+    } catch (error) {
+      if (!isSafeContextRecovery(label, error)) throw error;
+      const sessionId = root.session?.trim();
+      if (!sessionId) throw error;
+
+      const synchronized = await this.waitForAbortable(
+        this.command('cooperate')(caller, {
+          sessionId,
+          tabId: root.tabId,
+          action: 'sync',
+          policy: 'auto',
+        }),
+        signal,
+      );
+      const observation = objectRecord(synchronized.observation);
+      if (typeof synchronized.context_id === 'string') {
+        root.context = synchronized.context_id;
+      }
+      if (typeof synchronized.observation_id === 'string') {
+        root.observation = synchronized.observation_id;
+      } else if (typeof observation?.observation_id === 'string') {
+        root.observation = observation.observation_id;
+      }
+      return this.runWithSessionRecovery(handler, caller, root, signal);
     }
   }
 
@@ -1008,6 +1386,137 @@ function addAction(
   });
 }
 
+function addOfflineAction(
+  runtime: BskCliRuntime,
+  command: Command,
+  label: string,
+  handler: (root: RootOptions) => Promise<unknown>,
+): void {
+  command.action(async () => {
+    await runtime.executeOffline(command, label, handler);
+  });
+}
+
+async function capabilitiesResult(
+  root: RootOptions,
+): Promise<Record<string, unknown>> {
+  let daemonVersion: string | undefined;
+  let extensionVersion: string | undefined;
+  let extensionProtocol: string | undefined;
+  if (root.transport === 'local') {
+    try {
+      const endpoint = await discoverLocalDaemon({
+        bskHome: root.bskHome,
+        socketPath: root.daemonSocket,
+      });
+      daemonVersion = endpoint.info?.version;
+      const client = new LocalIpcClient({
+        socketPath: endpoint.socketPath,
+        connectTimeoutMs: 1_000,
+        callTimeoutMs: 2_000,
+      });
+      try {
+        const status = await commandLayer.systemStatus(client, { waitForBrowserMs: 0 });
+        daemonVersion = status.daemon_version;
+        extensionVersion = status.browsers[0]?.extension_version;
+        extensionProtocol = status.browsers[0]?.extension_protocol_version;
+      } finally {
+        await client.close().catch(() => undefined);
+      }
+    } catch {
+      // Capability discovery stays available while the daemon is offline.
+    }
+  }
+  const local = root.transport === 'local';
+  return {
+    transport: root.transport,
+    ...(daemonVersion === undefined ? {} : { daemon_version: daemonVersion }),
+    ...(extensionVersion === undefined ? {} : { extension_version: extensionVersion }),
+    ...(extensionProtocol === undefined ? {} : { extension_protocol: extensionProtocol }),
+    commands: {
+      snapshot: true,
+      observe: true,
+      screenshot: true,
+      upload: local,
+      download: local,
+      cookies: !local,
+      frames: !local,
+      cdp: !local,
+    },
+    unsupported_reason: local
+      ? {
+          cookies: 'remote_only_security',
+          frames: 'daemon_protocol_gap',
+          cdp: 'extension_only_method',
+        }
+      : {},
+  };
+}
+
+async function doctorResult(root: RootOptions): Promise<Record<string, unknown>> {
+  const home = resolveBskHome({
+    bskHome: root.bskHome,
+    socketPath: root.daemonSocket,
+  });
+  const daemonJson = path.join(home, 'daemon.json');
+  const warnings: string[] = [];
+  let endpoint: Awaited<ReturnType<typeof discoverLocalDaemon>> | undefined;
+  let status: Awaited<ReturnType<typeof commandLayer.systemStatus>> | undefined;
+
+  try {
+    endpoint = await discoverLocalDaemon({
+      bskHome: root.bskHome,
+      socketPath: root.daemonSocket,
+    });
+  } catch (error) {
+    warnings.push(errorText(error));
+  }
+
+  if (endpoint !== undefined) {
+    const client = new LocalIpcClient({
+      socketPath: endpoint.socketPath,
+      connectTimeoutMs: 2_000,
+      callTimeoutMs: 5_000,
+    });
+    try {
+      status = await commandLayer.systemStatus(client, { waitForBrowserMs: 0 });
+    } catch (error) {
+      warnings.push(errorText(error));
+    } finally {
+      await client.close().catch(() => undefined);
+    }
+  }
+
+  return {
+    transport: root.transport,
+    healthy: status !== undefined,
+    node_version: process.version,
+    cli_path: process.argv[1],
+    bsk_home: home,
+    daemon_json: {
+      path: daemonJson,
+      exists: fs.existsSync(daemonJson),
+    },
+    ...(endpoint?.info?.pid === undefined ? {} : { daemon_pid: endpoint.info.pid }),
+    ...(status?.daemon_version === undefined
+      ? endpoint?.info?.version === undefined
+        ? {}
+        : { daemon_version: endpoint.info.version }
+      : { daemon_version: status.daemon_version }),
+    ...(status === undefined ? {} : { uptime_secs: status.uptime_secs }),
+    ...(status === undefined ? {} : { browser_count: status.browsers.length }),
+    ...(status === undefined ? {} : { session_count: status.sessions.length }),
+    ...(status?.browsers[0]?.extension_version === undefined
+      ? {}
+      : { extension_version: status.browsers[0].extension_version }),
+    ...(status?.browsers[0]?.extension_protocol_version === undefined
+      ? {}
+      : { extension_protocol: status.browsers[0].extension_protocol_version }),
+    warnings,
+    capabilities: await capabilitiesResult(root),
+  };
+}
+
 /**
  * Construct the CLI without parsing argv or opening a socket.
  *
@@ -1028,6 +1537,7 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
   program
     .description('browser-skill CLI (remote WebSocket or local daemon IPC)')
     .exitOverride()
+    .enablePositionalOptions()
     .option(
       '--transport <transport>',
       'transport: remote WebSocket gateway or local Rust daemon IPC',
@@ -1073,6 +1583,14 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
       collect,
       [],
     )
+    .addOption(
+      new CommanderOption('--format <format>', 'auto, text, or json output')
+        .choices(['auto', 'text', 'json'])
+        .default(process.env[BSK_OUTPUT_FORMAT_ENV] ?? 'auto'),
+    )
+    .option('--focus', 'bring an Agent Window to the foreground')
+    .option('--no-focus', 'leave an Agent Window in the background')
+    .option('--foreground', 'root-level alias for session start --focus')
     .option('--json', 'emit the command result as JSON')
     .configureOutput({
       writeOut: (text) => runtime.writeOut(text),
@@ -1461,12 +1979,18 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
   snapshot
     .option('--max-depth <n>', 'maximum tree depth', (value: string) => parseInteger(value, '--max-depth'))
     .option('--max-tokens <n>', 'maximum output tokens', (value: string) => parseInteger(value, '--max-tokens'));
+  addSnapshotProfileOption(snapshot);
+  addSettlingOptions(snapshot);
   addAction(runtime, snapshot, 'snapshot', (_positional, local, client, root) =>
     runtime.command('snapshot')(client, {
       sessionId: requiredSession(root, 'snapshot'),
       tabId: root.tabId,
       maxDepth: typeof local.maxDepth === 'number' ? local.maxDepth : undefined,
       maxTokens: typeof local.maxTokens === 'number' ? local.maxTokens : undefined,
+      profile: local.profile as SnapshotProfile | undefined,
+      waitStableMs:
+        typeof local.waitStableMs === 'number' ? local.waitStableMs : undefined,
+      maxWaitMs: typeof local.maxWaitMs === 'number' ? local.maxWaitMs : undefined,
     }),
   );
 
@@ -1477,6 +2001,8 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
     .option('--max-tokens <n>', 'maximum output tokens', (value: string) => parseInteger(value, '--max-tokens'))
     .option('--debug-surfaces')
     .option('--probe-hover');
+  addSnapshotProfileOption(observe);
+  addSettlingOptions(observe);
   addAction(runtime, observe, 'observe', (_positional, local, client, root) =>
     runtime.command('observe')(client, {
       sessionId: requiredSession(root, 'observe'),
@@ -1484,8 +2010,12 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
       cursor: typeof local.cursor === 'string' ? local.cursor : undefined,
       maxDepth: typeof local.maxDepth === 'number' ? local.maxDepth : undefined,
       maxTokens: typeof local.maxTokens === 'number' ? local.maxTokens : undefined,
+      profile: local.profile as SnapshotProfile | undefined,
       debugSurfaces: local.debugSurfaces === true,
       probeHover: local.probeHover === true,
+      waitStableMs:
+        typeof local.waitStableMs === 'number' ? local.waitStableMs : undefined,
+      maxWaitMs: typeof local.maxWaitMs === 'number' ? local.maxWaitMs : undefined,
     }),
   );
 
@@ -1527,6 +2057,8 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
     .option('--ref <ref>')
     .option('--width <n>', 'capture width in CSS pixels (requires --height)', (value: string) => parseInteger(value, '--width'))
     .option('--height <n>', 'capture height in CSS pixels (requires --width)', (value: string) => parseInteger(value, '--height'))
+    .option('--restore-window', 'temporarily restore a minimized Agent Window')
+    .option('--no-restore-window', 'fail instead of restoring a minimized Agent Window')
     .option('--full-page')
     .option('--scope <scope>', 'follow or current')
     .option('--timeout <duration>', 'full-page timeout', parseTimeout)
@@ -1547,6 +2079,7 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
         ref: typeof local.ref === 'string' ? local.ref : undefined,
         width: typeof local.width === 'number' ? local.width : undefined,
         height: typeof local.height === 'number' ? local.height : undefined,
+        restoreWindow: local.restoreWindow !== false,
       }, outPath);
     // `artifacts` 是 Java 侧的产物登记协议（CliArtifactCandidateParser）：
     // 路径必须是 cwd 相对路径，绝对路径会被协议层直接丢弃。
@@ -1905,6 +2438,8 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
     .option('--max-tokens <n>', 'observation token budget', (value: string) =>
       parsePositiveInteger(value, '--max-tokens'),
     );
+  addSettlingOptions(cooperateCommand);
+  addSnapshotProfileOption(cooperateCommand);
   addAction(runtime, cooperateCommand, 'cooperate', (positional, local, client, root) =>
     runtime.command('cooperate')(client, {
       sessionId: requiredSession(root, 'cooperate'),
@@ -1917,6 +2452,10 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
       policy: local.policy as 'auto' | 'strict' | 'target' | undefined,
       timeoutMs: typeof local.timeoutMs === 'number' ? local.timeoutMs : undefined,
       maxTokens: typeof local.maxTokens === 'number' ? local.maxTokens : undefined,
+      profile: local.profile as SnapshotProfile | undefined,
+      waitStableMs:
+        typeof local.waitStableMs === 'number' ? local.waitStableMs : undefined,
+      maxWaitMs: typeof local.maxWaitMs === 'number' ? local.maxWaitMs : undefined,
     }),
   );
 
@@ -2225,7 +2764,17 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
     if (taskName !== undefined && requestId === undefined) {
       throw new BskUsageError('--name requires --request-id');
     }
-    const focusSource = command.getOptionValueSource('focus');
+    const localFocusSource = command.getOptionValueSource('focus');
+    if (root.foreground && root.focusSource === 'cli' && root.focus === false) {
+      throw new BskUsageError('--foreground conflicts with --no-focus');
+    }
+    const focused = localFocusSource === 'cli'
+      ? local.focus === true
+      : root.foreground
+        ? true
+        : root.focusSource === 'cli'
+          ? root.focus
+          : undefined;
     const commonParams = {
       agentName: typeof local.agentName === 'string' ? local.agentName : undefined,
       project: typeof local.project === 'string' ? local.project : undefined,
@@ -2236,7 +2785,7 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
       browserInstanceId: root.browser,
       width: typeof local.width === 'number' ? local.width : undefined,
       height: typeof local.height === 'number' ? local.height : undefined,
-      focused: focusSource === 'cli' ? local.focus === true : undefined,
+      focused,
     };
 
     if (root.transport === 'local') {
@@ -2418,6 +2967,16 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
     }),
   );
 
+  const capabilities = program
+    .command('capabilities')
+    .description('show supported commands without connecting to a browser');
+  addOfflineAction(runtime, capabilities, 'capabilities', capabilitiesResult);
+
+  const doctor = program
+    .command('doctor')
+    .description('diagnose the CLI, local daemon, and browser extension');
+  addOfflineAction(runtime, doctor, 'doctor', doctorResult);
+
   const emulate = program.command('emulate').description('override device and viewport properties');
   emulate
     .option('--device <preset>')
@@ -2469,6 +3028,43 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
   return { cli: program, runtime };
 }
 
+function outputFormatFromArgv(
+  argv: readonly string[],
+  stdout: BskCliOutput,
+): 'text' | 'json' {
+  if (process.env[BSK_AGENT_MODE_ENV] === '1') return 'json';
+  let explicitFormat: string | undefined;
+  let json = false;
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index];
+    if (token === '--') break;
+    if (!token.startsWith('-')) break;
+    if (token === '--json') {
+      json = true;
+      continue;
+    }
+    if (token === '--format') {
+      explicitFormat = argv[index + 1];
+      index += 1;
+      continue;
+    }
+    if (token.startsWith('--format=')) {
+      explicitFormat = token.slice('--format='.length);
+      continue;
+    }
+    const arity = ROOT_OPTION_ARITY[token];
+    if (arity === 1) index += 1;
+  }
+  if (json) return 'json';
+  let requested: BskOutputFormat;
+  try {
+    requested = parseOutputFormat(explicitFormat ?? process.env[BSK_OUTPUT_FORMAT_ENV] ?? 'auto');
+  } catch {
+    return streamIsTTY(stdout) ? 'text' : 'json';
+  }
+  return requested === 'auto' ? (streamIsTTY(stdout) ? 'text' : 'json') : requested;
+}
+
 /** Run the standalone CLI and return the process exit code. */
 export async function runBskCli(
   argv: readonly string[] = process.argv,
@@ -2476,15 +3072,14 @@ export async function runBskCli(
 ): Promise<number> {
   const { cli, runtime } = createBskCli(options);
   const args = hoistRootOptions(argv.slice(2)) as string[];
+  const stdout = options.stdout ?? DEFAULT_STDOUT;
   try {
     await cli.parseAsync(args, { from: 'user' });
     return runtime.exitCode();
   } catch (error) {
     if (isCommanderControlFlow(error)) return 0;
     const stderr = options.stderr ?? process.stderr;
-    // `--json` asks for machine-readable output; the failure has to honour that
-    // too, otherwise a caller that only parses JSON gets a bare English line.
-    if (args.includes('--json')) {
+    if (outputFormatFromArgv(args, stdout) === 'json') {
       stderr.write(`${JSON.stringify({ error: failureEnvelope(error) }, null, 2)}\n`);
     } else {
       stderr.write(formatFailure(error));

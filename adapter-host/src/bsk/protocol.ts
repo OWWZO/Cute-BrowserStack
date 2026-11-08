@@ -608,6 +608,9 @@ export interface SnapshotParams {
   tab_id?: number;
   max_depth?: number;
   max_tokens?: number;
+  profile?: "agent" | "interactive" | "full";
+  wait_stable_ms?: number;
+  max_wait_ms?: number;
 }
 
 export interface SnapshotResult {
@@ -615,6 +618,10 @@ export interface SnapshotResult {
   ref_count: number;
   tab_id: number;
   truncated: boolean;
+  node_count?: number;
+  tokens_saved?: number;
+  stable?: boolean;
+  waited_ms?: number;
   dialogs?: JavaScriptDialogInfo[];
 }
 
@@ -652,6 +659,9 @@ export interface ObserveParams {
   max_tokens?: number;
   debug_surfaces?: boolean;
   probe_hover?: boolean;
+  profile?: "agent" | "interactive" | "full";
+  wait_stable_ms?: number;
+  max_wait_ms?: number;
 }
 
 export interface ObserveResult {
@@ -660,6 +670,10 @@ export interface ObserveResult {
   ref_count: number;
   tab_id: number;
   truncated: boolean;
+  node_count?: number;
+  tokens_saved?: number;
+  stable?: boolean;
+  waited_ms?: number;
   dialogs?: JavaScriptDialogInfo[];
   hover_probe?: HoverProbeReport;
   debug?: ObserveDebug;
@@ -723,6 +737,8 @@ export interface ScreenshotParams {
   /** Capture at this CSS-pixel size instead of the tab's current viewport. */
   width?: number;
   height?: number;
+  /** Temporarily restore a minimized Agent Window while capturing. */
+  restore_window?: boolean;
 }
 
 export interface ScreenshotResult {
@@ -990,6 +1006,9 @@ export interface CooperateParams {
   tab_id?: number;
   timeout_ms?: number;
   max_tokens?: number;
+  profile?: "agent" | "interactive" | "full";
+  wait_stable_ms?: number;
+  max_wait_ms?: number;
 }
 
 export interface CooperateObservation {
@@ -998,6 +1017,8 @@ export interface CooperateObservation {
   ref_count: number;
   truncated: boolean;
   next_cursor?: string;
+  node_count?: number;
+  tokens_saved?: number;
 }
 
 export interface CooperateResult {

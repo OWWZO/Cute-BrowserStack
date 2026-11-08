@@ -132,6 +132,9 @@ export interface ScreenshotDeps {
   cdp?: SharedCdpRunner;
   tabsApi: ChromeTabsApi;
   captureApi: ChromeTabsCaptureApi;
+  windowApi?: ScreenshotWindowApi;
+  /** Injectable settling delay used after restoring a minimized window. */
+  wait?: (ms: number) => Promise<void>;
   /**
    * Bridge used to hide the in-page overlay while a screenshot is taken,
    * so captured frames only contain page content. Defaults to
@@ -140,12 +143,82 @@ export interface ScreenshotDeps {
   sendToTab?: CaptureSuppressSendToTab;
 }
 
+type WindowState =
+  | "normal"
+  | "minimized"
+  | "maximized"
+  | "fullscreen"
+  | "locked-fullscreen";
+
+export interface ScreenshotWindowApi {
+  get(windowId: number): Promise<{ state?: WindowState }>;
+  update(windowId: number, updateInfo: { state: WindowState }): Promise<unknown>;
+}
+
+export const chromeScreenshotWindowApi: ScreenshotWindowApi = {
+  get: (windowId) => chrome.windows.get(windowId),
+  update: (windowId, updateInfo) => chrome.windows.update(windowId, updateInfo),
+};
+
 function defaultScreenshotDeps(): ScreenshotDeps {
   return {
     cdp: new ChromiumCdp(),
     tabsApi: chromeTabsCaptureApi,
     captureApi: chromeTabsCaptureApi,
+    windowApi: chromeScreenshotWindowApi,
   };
+}
+
+function waitForWindowUpdate(ms = 120): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function withCapturableWindow<T>(
+  deps: ScreenshotDeps,
+  windowId: number,
+  restore: boolean,
+  capture: () => Promise<T>,
+): Promise<T | RpcError> {
+  const windows = deps.windowApi;
+  if (!windows) return capture();
+
+  let before: { state?: WindowState };
+  try {
+    before = await windows.get(windowId);
+  } catch {
+    // Window-state discovery is best-effort. The capture path itself still
+    // reports actionable CDP/capture errors.
+    return capture();
+  }
+  if (before.state !== "minimized") return capture();
+  if (!restore) {
+    return rpcError(
+      "cdp_failed",
+      "window_minimized",
+      "Cannot capture while the Agent Window is minimized",
+      { effect_state: "none", phase: "precondition", recovery: "bring_to_front" },
+    );
+  }
+
+  try {
+    await windows.update(windowId, { state: "normal" });
+    await (deps.wait ?? waitForWindowUpdate)(120);
+  } catch (error) {
+    return rpcError(
+      "cdp_failed",
+      "window_minimized",
+      `Cannot restore the minimized Agent Window: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+      { effect_state: "none", phase: "precondition", recovery: "bring_to_front" },
+    );
+  }
+
+  try {
+    return await capture();
+  } finally {
+    await windows.update(windowId, { state: "minimized" }).catch(() => undefined);
+  }
 }
 
 function cancelled(tool: string): RpcError {
@@ -301,6 +374,9 @@ export async function handleScreenshot(
   const ref = typeof params.ref === "string" && params.ref.length > 0 ? params.ref : null;
   const size = validateCaptureSize(params.width, params.height);
   if (typeof size === "object" && size !== null && "code" in size) return size;
+  const restoreWindow = params.restore_window !== false;
+  const capturable = <T>(capture: () => Promise<T>) =>
+    withCapturableWindow(deps, target.windowId, restoreWindow, capture);
   // A requested size is a CDP viewport override; `captureVisibleTab` can only
   // photograph the real window, so a sized capture always takes the CDP path.
   if (size && !deps.cdp) {
@@ -317,10 +393,12 @@ export async function handleScreenshot(
     if (entry?.kind === "visual-region") {
       clearVisualCapture(ctx.refStore, ref);
       deps.cdp.trackSessionTab?.(ctx.sessionId, target.tabId);
-      const captured = await withExtensionOverlayHidden(
-        target.tabId,
-        () => captureVisualScreenshot(deps.cdp!, entry.candidate, signal),
-        deps.sendToTab,
+      const captured = await capturable(() =>
+        withExtensionOverlayHidden(
+          target.tabId,
+          () => captureVisualScreenshot(deps.cdp!, entry.candidate, signal),
+          deps.sendToTab,
+        ),
       );
       if (isRpcError(captured)) return captured;
       const { mapping, ...image } = captured;
@@ -351,18 +429,20 @@ export async function handleScreenshot(
       tabId: target.tabId,
       ...(node.cdpSessionId ? { sessionId: node.cdpSessionId } : {}),
     };
-    const captured = await withExtensionOverlayHidden(
-      target.tabId,
-      () =>
-        captureElementScreenshot(
-          cdp,
-          target.tabId,
-          nodeTarget,
-          node.backendNodeId,
-          node.frameId,
-          signal,
-        ),
-      deps.sendToTab,
+    const captured = await capturable(() =>
+      withExtensionOverlayHidden(
+        target.tabId,
+        () =>
+          captureElementScreenshot(
+            cdp,
+            target.tabId,
+            nodeTarget,
+            node.backendNodeId,
+            node.frameId,
+            signal,
+          ),
+        deps.sendToTab,
+      ),
     );
     if (isRpcError(captured)) return captured;
     if (signal?.aborted) return cancelled("screenshot");
@@ -387,28 +467,30 @@ export async function handleScreenshot(
       );
     }
     cdp.trackSessionTab?.(ctx.sessionId, target.tabId);
-    const captured = await withTemporaryViewport(
-      cdp,
-      ctx,
-      target.tabId,
-      size,
-      () =>
-        captureControlledViewport(
-          cdp,
-          target.tabId,
-          async () => {
-            if (manager.get(ctx.sessionId) !== ctx || !isAgentControlledTab(ctx, target.tabId))
-              return false;
-            const tab = await deps.tabsApi.get(target.tabId);
-            return (
-              manager.get(ctx.sessionId) === ctx &&
-              isAgentControlledTab(ctx, target.tabId) &&
-              tab.id === target.tabId &&
-              tab.windowId === ctx.agentWindowId
-            );
-          },
-          signal,
-          deps.sendToTab,
+    const captured = await capturable(() =>
+      withTemporaryViewport(
+        cdp,
+        ctx,
+        target.tabId,
+        size,
+        () =>
+          captureControlledViewport(
+            cdp,
+            target.tabId,
+            async () => {
+              if (manager.get(ctx.sessionId) !== ctx || !isAgentControlledTab(ctx, target.tabId))
+                return false;
+              const tab = await deps.tabsApi.get(target.tabId);
+              return (
+                manager.get(ctx.sessionId) === ctx &&
+                isAgentControlledTab(ctx, target.tabId) &&
+                tab.id === target.tabId &&
+                tab.windowId === ctx.agentWindowId
+              );
+            },
+            signal,
+            deps.sendToTab,
+          ),
         ),
     );
     if (isRpcError(captured)) return captured;
@@ -423,12 +505,15 @@ export async function handleScreenshot(
     );
   }
 
-  const captured = await withTemporaryViewport(deps.cdp!, ctx, target.tabId, size, () =>
-    withExtensionOverlayHidden(
-      target.tabId,
-      () => captureFullTabPng(deps, ctx, target, signal),
-      deps.sendToTab,
-    ),
+  const captured = await capturable(
+    () =>
+      withTemporaryViewport(deps.cdp!, ctx, target.tabId, size, () =>
+        withExtensionOverlayHidden(
+          target.tabId,
+          () => captureFullTabPng(deps, ctx, target, signal),
+          deps.sendToTab,
+        ),
+      ),
   );
   if (isRpcError(captured)) return captured;
   if (signal?.aborted) return cancelled("screenshot");
@@ -453,6 +538,113 @@ export async function handleScreenshot(
  * `./shared` so M6 callers see the same type.
  */
 export type CdpRunner = SharedCdpRunner;
+
+interface SettlingResult {
+  stable: boolean;
+  waited_ms: number;
+}
+
+function waitOutsidePage(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+  });
+}
+
+/**
+ * Wait for mutations in the top-level document to stop for `stableMs`.
+ * Polling from the extension avoids hidden-tab timer throttling in the page.
+ */
+export async function waitForDomStability(
+  cdp: CdpRunner,
+  tabId: number,
+  stableMs: number,
+  maxWaitMs: number,
+  signal?: AbortSignal,
+): Promise<SettlingResult> {
+  if (stableMs <= 0) return { stable: true, waited_ms: 0 };
+  const key = `__bskSettle_${crypto.randomUUID().replaceAll("-", "")}`;
+  const quotedKey = JSON.stringify(key);
+  const startedAt = Date.now();
+  try {
+    const installed = await cdp.send<{
+      result?: { value?: unknown };
+      exceptionDetails?: unknown;
+    }>(tabId, "Runtime.evaluate", {
+      expression: `(() => {
+        const root = document.documentElement;
+        if (!root) return false;
+        const state = { last: performance.now(), observer: null };
+        state.observer = new MutationObserver(() => { state.last = performance.now(); });
+        state.observer.observe(root, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          characterData: true
+        });
+        window[${quotedKey}] = state;
+        return true;
+      })()`,
+      returnByValue: true,
+    });
+    if (installed.exceptionDetails || installed.result?.value !== true)
+      return { stable: true, waited_ms: 0 };
+
+    while (Date.now() - startedAt < maxWaitMs) {
+      signal?.throwIfAborted();
+      await waitOutsidePage(
+        Math.min(50, Math.max(1, maxWaitMs - (Date.now() - startedAt))),
+        signal,
+      );
+      const sampled = await cdp.send<{
+        result?: {
+          value?: { stable?: unknown; waited_ms?: unknown };
+        };
+        exceptionDetails?: unknown;
+      }>(tabId, "Runtime.evaluate", {
+        expression: `(() => {
+          const state = window[${quotedKey}];
+          if (!state) return { stable: false, waited_ms: 0 };
+          return {
+            stable: performance.now() - state.last >= ${stableMs},
+            waited_ms: Math.round(performance.now() - state.last)
+          };
+        })()`,
+        returnByValue: true,
+      });
+      const value = sampled.result?.value;
+      if (!sampled.exceptionDetails && value?.stable === true)
+        return {
+          stable: true,
+          waited_ms: Date.now() - startedAt,
+        };
+    }
+    return { stable: false, waited_ms: Date.now() - startedAt };
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return { stable: false, waited_ms: Date.now() - startedAt };
+  } finally {
+    await cdp
+      .send(tabId, "Runtime.evaluate", {
+        expression: `(() => {
+          const state = window[${quotedKey}];
+          state?.observer?.disconnect();
+          delete window[${quotedKey}];
+          return true;
+        })()`,
+        returnByValue: true,
+      })
+      .catch(() => undefined);
+  }
+}
 
 /** Subset of CDP `AXNode` we care about — see `Accessibility.AXNode`. */
 export type CdpAxNode = SemanticAxNode;
@@ -1148,6 +1340,84 @@ export const OBSERVE_IDENTITY_LOOP_WINDOW_MS = 120_000;
 /** Consecutive identity failures before the failure is named anti-debugging. */
 export const OBSERVE_IDENTITY_LOOP_FAILURES = 3;
 
+export type SnapshotProfile = "agent" | "interactive" | "full";
+
+export interface SnapshotProfileResult {
+  text: string;
+  node_count: number;
+  tokens_saved: number;
+}
+
+function isSnapshotFrameLine(line: string): boolean {
+  const trimmed = line.trimStart();
+  return trimmed.startsWith("@") || /^L\d+\b/.test(trimmed);
+}
+
+function semanticPayload(line: string): { role: string; text: string; indent: number } | undefined {
+  const match = /^(\s*)([A-Za-z][\w-]*)\s+"(.*)"(?:\s+\[.*\])?\s*$/.exec(line);
+  if (!match) return undefined;
+  return { indent: match[1].length, role: match[2], text: match[3] };
+}
+
+function shortenQuotedLabels(line: string): string {
+  return line.replace(/"([^"]{220,})"/g, (_match, value: string) => `"${value.slice(0, 180)}..."`);
+}
+
+/**
+ * Reduce VOM noise without changing ref numbering. Agent mode keeps readable
+ * page content while dropping duplicate StaticText leaves and clipping
+ * pathological labels; interactive mode keeps only structure plus refs.
+ */
+export function applySnapshotProfile(
+  text: string,
+  profile: SnapshotProfile = "full",
+): SnapshotProfileResult {
+  if (profile === "full") {
+    const nodeCount = text
+      .split("\n")
+      .filter((line) => line.trim() && !isSnapshotFrameLine(line)).length;
+    return { text, node_count: nodeCount, tokens_saved: 0 };
+  }
+
+  const kept: string[] = [];
+  let saved = 0;
+  let previous: ReturnType<typeof semanticPayload>;
+  let nodeCount = 0;
+
+  for (const original of text.split("\n")) {
+    const shortened = shortenQuotedLabels(original);
+    saved += Math.max(0, estimateLineTokens(original) - estimateLineTokens(shortened));
+    const payload = semanticPayload(shortened);
+    const hasRef = /@e\d+\b/.test(shortened);
+    const frameLine = isSnapshotFrameLine(shortened);
+    const duplicateStaticText =
+      payload?.role === "StaticText"
+      && previous !== undefined
+      && payload.text === previous.text
+      && payload.indent > previous.indent;
+    const interactiveKeep =
+      frameLine
+      || hasRef
+      || payload?.role === "RootWebArea"
+      || payload?.role === "dialog"
+      || payload?.role === "alertdialog";
+
+    if ((profile === "agent" && duplicateStaticText) || (profile === "interactive" && !interactiveKeep)) {
+      saved += estimateLineTokens(shortened);
+      continue;
+    }
+    kept.push(shortened);
+    if (!frameLine && shortened.trim()) nodeCount++;
+    previous = payload;
+  }
+
+  return {
+    text: kept.join("\n"),
+    node_count: nodeCount,
+    tokens_saved: saved,
+  };
+}
+
 /** Identity-failure bookkeeping key for one session's tab. */
 function observeIdentityKey(sessionId: string, tabId: number): string {
   return `${sessionId}:${tabId}`;
@@ -1220,6 +1490,20 @@ async function handleVomObservation(
   signal?: AbortSignal,
 ): Promise<SnapshotResult | ObserveResult | RpcError> {
   if (signal?.aborted) return cancelled(toolName);
+  if (
+    params.profile !== undefined
+    && !["agent", "interactive", "full"].includes(params.profile)
+  )
+    return { code: "invalid_params", message: "profile must be agent, interactive or full" };
+  const profile = (params.profile ?? "full") as SnapshotProfile;
+  const waitStableMs = params.wait_stable_ms ?? 0;
+  const maxWaitMs = params.max_wait_ms ?? Math.max(2_000, waitStableMs);
+  if (!Number.isInteger(waitStableMs) || waitStableMs < 0 || waitStableMs > 10_000)
+    return { code: "invalid_params", message: "wait_stable_ms must be in 0..=10000" };
+  if (!Number.isInteger(maxWaitMs) || maxWaitMs < 0 || maxWaitMs > 25_000)
+    return { code: "invalid_params", message: "max_wait_ms must be in 0..=25000" };
+  if (maxWaitMs < waitStableMs)
+    return { code: "invalid_params", message: "max_wait_ms must be at least wait_stable_ms" };
   const ctxOrErr = lookupSession(manager, params, toolName);
   if (isRpcError(ctxOrErr)) return ctxOrErr;
   const ctx = ctxOrErr;
@@ -1237,6 +1521,22 @@ async function handleVomObservation(
   const denied = enforceToolTargetScope(ctx, target, effect, toolName);
   if (denied) return denied;
   const dialogCursor = markDialogCursor(deps.cdp, target.tabId);
+  const cursor = toolName === "observe" ? (params as ObserveParams).cursor : undefined;
+  let stability = { stable: true, waited_ms: 0 };
+  if (!cursor && waitStableMs > 0) {
+    try {
+      stability = await waitForDomStability(
+        deps.cdp,
+        target.tabId,
+        waitStableMs,
+        maxWaitMs,
+        signal,
+      );
+    } catch (error) {
+      if (signal?.aborted) return cancelled(toolName);
+      throw error;
+    }
+  }
 
   // Anti-debugging reload-loop bookkeeping: the streak is cleared the
   // moment any read of this tab succeeds (see the helper above).
@@ -1248,7 +1548,6 @@ async function handleVomObservation(
     deps.cdp.trackSessionTab?.(ctx.sessionId, target.tabId);
     const effectiveConditionalSurfaceProbe =
       deps.conditionalSurfaceProbe ?? conditionalSurfaceProbe;
-    const cursor = toolName === "observe" ? (params as ObserveParams).cursor : undefined;
     if (cursor) {
       if (
         params.max_depth !== undefined ||
@@ -1274,7 +1573,14 @@ async function handleVomObservation(
           "Control policy changed during observation; observe again",
         );
       readSucceeded = true;
-      return attachDialogs(deps.cdp, target.tabId, dialogCursor, page);
+      const profiled = applySnapshotProfile(page.text, profile);
+      return attachDialogs(deps.cdp, target.tabId, dialogCursor, {
+        ...page,
+        text: profiled.text,
+        node_count: profiled.node_count,
+        tokens_saved: profiled.tokens_saved,
+        ...stability,
+      });
     }
     clearObservationContinuation(refStore);
     const documentRevision = sessionRefs.documentRevision(target.tabId);
@@ -1313,8 +1619,13 @@ async function handleVomObservation(
       );
       if (isRpcError(page)) return page;
       readSucceeded = true;
+      const profiled = applySnapshotProfile(page.text, profile);
       return attachDialogs(deps.cdp, target.tabId, dialogCursor, {
         ...page,
+        text: profiled.text,
+        node_count: profiled.node_count,
+        tokens_saved: profiled.tokens_saved,
+        ...stability,
         ...(observation.hoverProbe?.performed
           ? {
               hover_probe: {
@@ -1357,12 +1668,16 @@ async function handleVomObservation(
       }),
     );
     readSucceeded = true;
+    const profiled = applySnapshotProfile(observation.text, profile);
     return attachDialogs(deps.cdp, target.tabId, dialogCursor, {
       observation_id: refStore.observationId,
-      text: observation.text,
+      text: profiled.text,
       ref_count: observation.refs.length,
       tab_id: target.tabId,
       truncated: observation.truncated,
+      node_count: profiled.node_count,
+      tokens_saved: profiled.tokens_saved,
+      ...stability,
       ...(toolName === "observe" && observation.hoverProbe?.performed
         ? {
             hover_probe: {

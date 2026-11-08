@@ -53,6 +53,8 @@ const EXPECTED_COMMANDS = [
   'tab',
   'browsers',
   'status',
+  'capabilities',
+  'doctor',
   'emulate',
   'window',
 ] as const;
@@ -118,11 +120,12 @@ async function parse(
   await program.parseAsync(argv, { from: 'user' });
 }
 
-function makeCapture() {
+function makeCapture(isTTY = true) {
   const stdout: string[] = [];
   const stderr: string[] = [];
   const out = new PassThrough();
   const err = new PassThrough();
+  Object.defineProperty(out, 'isTTY', { value: isTTY });
   out.on('data', (chunk: Buffer) => stdout.push(chunk.toString('utf8')));
   err.on('data', (chunk: Buffer) => stderr.push(chunk.toString('utf8')));
   return {
@@ -247,6 +250,200 @@ describe('buildBskCli', () => {
     });
     // 输出带上实际使用的 session_id，让 agent 能核对操作的是哪个会话。
     expect(capture.text()).toBe('navigate ok session_id=s9 tab_id=9 url=https://example.test/ reached=commit\n');
+  });
+
+  it('auto-selects JSON when stdout is not a TTY', async () => {
+    const result = { tab_id: 9, url: 'https://example.test/', reached: 'commit' };
+    const capture = makeCapture(false);
+    const program = buildBskCli({
+      client: new FakeClient(),
+      commandLayer: { navigate: async () => result },
+      stdout: capture.out,
+      stderr: capture.err,
+    });
+
+    await parse(program, ['--session', 's9', 'navigate', 'https://example.test/path']);
+
+    expect(JSON.parse(capture.text())).toEqual(result);
+  });
+
+  it('honours --format text on a non-TTY stream', async () => {
+    const result = { tab_id: 9, url: 'https://example.test/', reached: 'commit' };
+    const capture = makeCapture(false);
+    const program = buildBskCli({
+      client: new FakeClient(),
+      commandLayer: { navigate: async () => result },
+      stdout: capture.out,
+      stderr: capture.err,
+    });
+
+    await parse(program, [
+      '--format', 'text', '--session', 's9', 'navigate', 'https://example.test/path',
+    ]);
+
+    expect(capture.text()).toContain('navigate ok session_id=s9');
+  });
+
+  it('treats --format json exactly like --json', async () => {
+    const result = { tab_id: 9, url: 'https://example.test/', reached: 'commit' };
+    const capture = makeCapture();
+    const program = buildBskCli({
+      client: new FakeClient(),
+      commandLayer: { navigate: async () => result },
+      stdout: capture.out,
+      stderr: capture.err,
+    });
+
+    await parse(program, [
+      '--format', 'json', '--session', 's9', 'navigate', 'https://example.test/path',
+    ]);
+
+    expect(JSON.parse(capture.text())).toEqual(result);
+  });
+
+  it('reads BSK_OUTPUT_FORMAT and lets explicit --format win', async () => {
+    const previous = process.env.BSK_OUTPUT_FORMAT;
+    process.env.BSK_OUTPUT_FORMAT = 'text';
+    try {
+      const result = { tab_id: 9, url: 'https://example.test/', reached: 'commit' };
+      const fromEnv = makeCapture(false);
+      const envProgram = buildBskCli({
+        client: new FakeClient(),
+        commandLayer: { navigate: async () => result },
+        stdout: fromEnv.out,
+        stderr: fromEnv.err,
+      });
+      await parse(envProgram, ['--session', 's9', 'navigate', 'https://example.test/']);
+      expect(fromEnv.text()).toContain('navigate ok');
+
+      const explicit = makeCapture(false);
+      const explicitProgram = buildBskCli({
+        client: new FakeClient(),
+        commandLayer: { navigate: async () => result },
+        stdout: explicit.out,
+        stderr: explicit.err,
+      });
+      await parse(explicitProgram, [
+        '--format', 'json', '--session', 's9', 'navigate', 'https://example.test/',
+      ]);
+      expect(JSON.parse(explicit.text())).toEqual(result);
+    } finally {
+      if (previous === undefined) delete process.env.BSK_OUTPUT_FORMAT;
+      else process.env.BSK_OUTPUT_FORMAT = previous;
+    }
+  });
+
+  it('lets BSK_AGENT_MODE force JSON even on a TTY', async () => {
+    const previous = process.env.BSK_AGENT_MODE;
+    process.env.BSK_AGENT_MODE = '1';
+    try {
+      const result = { tab_id: 9, url: 'https://example.test/', reached: 'commit' };
+      const capture = makeCapture();
+      const program = buildBskCli({
+        client: new FakeClient(),
+        commandLayer: { navigate: async () => result },
+        stdout: capture.out,
+        stderr: capture.err,
+      });
+      await parse(program, ['--session', 's9', 'navigate', 'https://example.test/']);
+      expect(JSON.parse(capture.text())).toEqual(result);
+    } finally {
+      if (previous === undefined) delete process.env.BSK_AGENT_MODE;
+      else process.env.BSK_AGENT_MODE = previous;
+    }
+  });
+
+  it('renders snapshot text and metadata instead of a bare status line', async () => {
+    const client = new FakeClient();
+    client.onCall = async () => ({
+      tab_id: 4,
+      observation_id: 'obs-1',
+      ref_count: 2,
+      truncated: false,
+      text: '@vom 1\nL1 page\n  @e1 button "搜索"',
+    });
+    const capture = makeCapture();
+    const program = buildBskCli({ client, stdout: capture.out, stderr: capture.err });
+
+    await parse(program, ['--session', 'xhs', 'snapshot']);
+
+    expect(capture.text()).toBe(
+      'snapshot ok session_id=xhs tab_id=4 observation_id=obs-1 ref_count=2 truncated=false\n'
+      + '@vom 1\nL1 page\n  @e1 button "搜索"\n',
+    );
+  });
+
+  it('uses BSK_SNAPSHOT_PROFILE for agent-mode snapshots', async () => {
+    const previous = process.env.BSK_SNAPSHOT_PROFILE;
+    process.env.BSK_SNAPSHOT_PROFILE = 'agent';
+    try {
+      const client = new FakeClient();
+      client.onCall = async () => ({
+        tab_id: 4,
+        ref_count: 1,
+        node_count: 3,
+        tokens_saved: 120,
+        truncated: false,
+        text: '@vom 1\nL1 page\n  @e1 button "搜索"',
+      });
+      const capture = makeCapture();
+      const program = buildBskCli({ client, stdout: capture.out, stderr: capture.err });
+
+      await parse(program, ['--session', 'xhs', 'snapshot']);
+
+      expect((client.calls[0]?.params as Record<string, unknown>).profile).toBe('agent');
+      expect(capture.text()).toContain('node_count=3 tokens_saved=120');
+    } finally {
+      if (previous === undefined) delete process.env.BSK_SNAPSHOT_PROFILE;
+      else process.env.BSK_SNAPSHOT_PROFILE = previous;
+    }
+  });
+
+  it('renders cooperate sync ids and observation text', async () => {
+    const client = new FakeClient();
+    client.onCall = async () => ({
+      context_id: 'ctx-1',
+      tab_id: 5,
+      observation: {
+        observation_id: 'obs-1',
+        ref_count: 2,
+        truncated: false,
+        text: '@vom 1\nL1 page\n  @e1 button "打开"',
+      },
+    });
+    const capture = makeCapture();
+    const program = buildBskCli({ client, stdout: capture.out, stderr: capture.err });
+
+    await parse(program, ['--session', 'xhs', 'cooperate', 'sync']);
+
+    expect(capture.text()).toBe(
+      'cooperate ok session_id=xhs tab_id=5 context_id=ctx-1 observation_id=obs-1 '
+      + 'ref_count=2 truncated=false\n'
+      + '@vom 1\nL1 page\n  @e1 button "打开"\n',
+    );
+  });
+
+  it('forwards cooperate settling bounds', async () => {
+    const client = new FakeClient();
+    client.onCall = async () => ({ context_id: 'ctx-1', stable: true, waited_ms: 215 });
+    const program = buildBskCli({ client });
+
+    await parse(program, [
+      '--json',
+      '--session',
+      'xhs',
+      'cooperate',
+      'sync',
+      '--wait-stable-ms',
+      '200',
+      '--max-wait-ms',
+      '2000',
+    ]);
+
+    expect(client.calls[0]?.params).toMatchObject({
+      wait_stable_ms: 200,
+      max_wait_ms: 2000,
+    });
   });
 
   it('dispatches through the shared command library for human output too', async () => {
@@ -414,6 +611,66 @@ describe('bsk session handling', () => {
     ]);
   });
 
+  it('leaves extract output --format with the extract subcommand', () => {
+    expect(hoistRootOptions([
+      'extract',
+      'table',
+      '--format',
+      'csv',
+      '--session',
+      's1',
+    ])).toEqual([
+      '--session',
+      's1',
+      'extract',
+      'table',
+      '--format',
+      'csv',
+    ]);
+    expect(hoistRootOptions([
+      '--format',
+      'text',
+      'extract',
+      'table',
+      '--format',
+      'csv',
+    ])).toEqual([
+      '--format',
+      'text',
+      'extract',
+      'table',
+      '--format',
+      'csv',
+    ]);
+  });
+
+  it('accepts focus before or after session start through the root alias', async () => {
+    for (const argv of [
+      ['--session', 's1', '--foreground', 'session', 'start'],
+      hoistRootOptions(['--session', 's1', 'session', 'start', '--focus']),
+    ]) {
+      const client = new FakeClient();
+      client.onCall = async () => ({ agent_window_id: 7 });
+      const program = buildBskCli({ client });
+
+      await parse(program, argv);
+
+      expect((client.calls[0]?.params as Record<string, unknown>).focused).toBe(true);
+    }
+  });
+
+  it('maps root --no-focus to focused=false', async () => {
+    const client = new FakeClient();
+    client.onCall = async () => ({ agent_window_id: 7 });
+    const program = buildBskCli({ client });
+
+    await parse(program, hoistRootOptions([
+      '--session', 's1', 'session', 'start', '--no-focus',
+    ]));
+
+    expect((client.calls[0]?.params as Record<string, unknown>).focused).toBe(false);
+  });
+
   it('accepts a session written after the subcommand', async () => {
     const client = new FakeClient();
     const program = buildBskCli({ client });
@@ -562,6 +819,92 @@ describe('bsk session handling', () => {
     expect(client.calls.map((call) => call.method)).toEqual(['tool.click']);
   });
 
+  it('re-synchronizes and retries a reversible action once when no effect was applied', async () => {
+    const client = new FakeClient();
+    let navigationAttempts = 0;
+    client.onCall = async (method) => {
+      if (method === METHODS.toolNavigateBack) {
+        navigationAttempts += 1;
+        if (navigationAttempts === 1) {
+          throw new BskRpcError({
+            code: 'permission_denied',
+            message: 'control context is stale',
+            data: {
+              reason: 'control_context_invalid',
+              effect_state: 'none',
+            },
+          });
+        }
+        return { tab_id: 3, url: 'https://example.test/previous', reached: 'load' };
+      }
+      if (method === METHODS.toolCooperate) {
+        return {
+          context_id: 'ctx-new',
+          observation: {
+            observation_id: 'obs-new',
+            ref_count: 1,
+            truncated: false,
+            text: '@vom 1\nL1 page',
+          },
+        };
+      }
+      throw new Error(`unexpected method ${method}`);
+    };
+    const program = buildBskCli({ client });
+
+    await parse(program, ['--session', 's1', '--tab-id', '3', 'navigate-back']);
+
+    expect(client.calls.map((call) => call.method)).toEqual([
+      METHODS.toolNavigateBack,
+      METHODS.toolCooperate,
+      METHODS.toolNavigateBack,
+    ]);
+    expect((client.calls[2]?.params as Record<string, unknown>)).toMatchObject({
+      context_id: 'ctx-new',
+      observation_id: 'obs-new',
+    });
+  });
+
+  it('never auto-retries a write even when the failure says effect_state=none', async () => {
+    const client = new FakeClient();
+    client.onCall = async () => {
+      throw new BskRpcError({
+        code: 'permission_denied',
+        message: 'control context is stale',
+        data: {
+          reason: 'control_context_invalid',
+          effect_state: 'none',
+        },
+      });
+    };
+    const program = buildBskCli({ client });
+
+    await expect(parse(program, ['--session', 's1', 'click', '@e3'])).rejects.toMatchObject({
+      code: 'permission_denied',
+    });
+    expect(client.calls.map((call) => call.method)).toEqual([METHODS.toolClick]);
+  });
+
+  it('does not auto-retry a reversible action when the effect is unknown', async () => {
+    const client = new FakeClient();
+    client.onCall = async () => {
+      throw new BskRpcError({
+        code: 'permission_denied',
+        message: 'control context is stale',
+        data: {
+          reason: 'control_context_invalid',
+          effect_state: 'unknown',
+        },
+      });
+    };
+    const program = buildBskCli({ client });
+
+    await expect(
+      parse(program, ['--session', 's1', 'navigate-back']),
+    ).rejects.toMatchObject({ code: 'permission_denied' });
+    expect(client.calls.map((call) => call.method)).toEqual([METHODS.toolNavigateBack]);
+  });
+
   it('starts a session through the extension-level method and reports the session id', async () => {
     const client = new FakeClient();
     client.onCall = async () => ({ agent_window_id: 7, interaction: { mode: 'auto' } });
@@ -573,6 +916,22 @@ describe('bsk session handling', () => {
     expect(client.calls.map((call) => call.method)).toEqual(['tool.session_start']);
     expect((client.calls[0]?.params as { session_id?: string }).session_id).toBe('s1');
     expect(JSON.parse(capture.text())).toMatchObject({ session_id: 's1', agent_window_id: 7 });
+  });
+
+  it('renders session start metadata in text mode', async () => {
+    const client = new FakeClient();
+    client.onCall = async () => ({
+      agent_window_id: 7,
+      browser_instance_id: 'browser-1',
+    });
+    const capture = makeCapture();
+    const program = buildBskCli({ client, stdout: capture.out, stderr: capture.err });
+
+    await parse(program, ['--session', 's1', 'session', 'start']);
+
+    expect(capture.text()).toBe(
+      'session start ok session_id=s1 browser_instance_id=browser-1 agent_window_id=7\n',
+    );
   });
 
   it('hoists --relay written after the subcommand', () => {
@@ -912,6 +1271,81 @@ describe('bsk local transport', () => {
     expect(client.calls).toEqual([]);
   });
 
+  it('reports local capabilities without opening a client', async () => {
+    const home = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'bsk-capabilities-'));
+    const factory = vi.fn(async () => new FakeClient());
+    const capture = makeCapture();
+    const program = buildBskCli({
+      clientFactory: factory,
+      stdout: capture.out,
+      stderr: capture.err,
+    });
+
+    try {
+      await parse(program, [
+        '--transport',
+        'local',
+        '--bsk-home',
+        home,
+        '--json',
+        'capabilities',
+      ]);
+    } finally {
+      await fs.promises.rm(home, { recursive: true, force: true });
+    }
+
+    expect(factory).not.toHaveBeenCalled();
+    expect(JSON.parse(capture.text())).toMatchObject({
+      transport: 'local',
+      commands: {
+        snapshot: true,
+        upload: true,
+        cookies: false,
+        cdp: false,
+      },
+      unsupported_reason: {
+        cookies: 'remote_only_security',
+      },
+    });
+  });
+
+  it('diagnoses an offline local daemon without opening a client', async () => {
+    const home = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'bsk-doctor-'));
+    const socketPath = path.join(home, 'missing.sock');
+    await fs.promises.writeFile(
+      path.join(home, 'daemon.json'),
+      JSON.stringify({ sock_path: socketPath, version: '0.4.2', pid: 123 }),
+    );
+    const factory = vi.fn(async () => new FakeClient());
+    const capture = makeCapture();
+    const program = buildBskCli({
+      clientFactory: factory,
+      stdout: capture.out,
+      stderr: capture.err,
+    });
+
+    try {
+      await parse(program, [
+        '--transport',
+        'local',
+        '--bsk-home',
+        home,
+        '--json',
+        'doctor',
+      ]);
+    } finally {
+      await fs.promises.rm(home, { recursive: true, force: true });
+    }
+
+    expect(factory).not.toHaveBeenCalled();
+    expect(JSON.parse(capture.text())).toMatchObject({
+      transport: 'local',
+      healthy: false,
+      daemon_json: { exists: true },
+      daemon_version: '0.4.2',
+    });
+  });
+
   it('rejects --relay together with local transport before opening a client', async () => {
     const factory = vi.fn(async () => new FakeClient());
     const program = buildBskCli({ clientFactory: factory });
@@ -1067,6 +1501,58 @@ describe('bsk failure rendering', () => {
     expect(String(parsed.error.hint)).toMatch(/Inspect the page state/);
     // The human-readable three-line form must not leak into JSON mode.
     expect(capture.errorText()).not.toContain('Error:');
+  });
+
+  it('preserves rpc data and id in JSON failures', async () => {
+    const { BskRpcError } = await import('./bsk/errors.js');
+    const client = new FakeClient();
+    client.onCall = async () => {
+      throw new BskRpcError({
+        code: 'permission_denied',
+        message: 'This action requires a valid control context',
+        data: {
+          reason: 'control_context_invalid',
+          phase: 'precondition',
+          effect_state: 'none',
+          recovery: 'auto_sync',
+        },
+      }, 'rpc-123');
+    };
+    const capture = makeCapture(false);
+
+    await runBskCli(
+      ['node', 'bsk', '--format', 'json', '--session', 's1', 'click', '@e3'],
+      { client, stdout: capture.out, stderr: capture.err },
+    );
+
+    expect(JSON.parse(capture.errorText())).toMatchObject({
+      error: {
+        code: 'permission_denied',
+        rpc_id: 'rpc-123',
+        data: {
+          reason: 'control_context_invalid',
+          effect_state: 'none',
+        },
+        reason: 'control_context_invalid',
+        retry: 'retry_after_fix',
+      },
+    });
+  });
+
+  it('uses the conflict error rather than silently preferring --json or --format text', async () => {
+    const capture = makeCapture();
+    const code = await runBskCli(
+      ['node', 'bsk', '--json', '--format', 'text', '--session', 's1', 'click', '@e3'],
+      { client: new FakeClient(), stdout: capture.out, stderr: capture.err },
+    );
+
+    expect(code).toBe(2);
+    expect(JSON.parse(capture.errorText())).toMatchObject({
+      error: {
+        message: '--json conflicts with --format text',
+        retry: 'retry_after_fix',
+      },
+    });
   });
 });
 
