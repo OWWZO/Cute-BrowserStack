@@ -2240,24 +2240,18 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
     };
 
     if (root.transport === 'local') {
-      // The Rust daemon owns the session registry and allocates the id. A
-      // caller-chosen id would be silently ignored, so reject it early.
-      if (root.session?.trim()) {
-        throw new BskUsageError(
-          'local session start allocates the session id; omit --session on `session start` '
-          + 'and pass the returned id to later commands',
-        );
-      }
+      const requestedSession = root.session?.trim();
       if (requestId !== undefined) {
         return runtime.command('sessionStartTracked')(client, {
-          sessionId: '',
+          sessionId: requestedSession ?? '',
+          requestedSessionId: requestedSession,
           ...commonParams,
           requestId,
           taskName,
         });
       }
       return runtime.command('sessionStartDaemon')(client, {
-        sessionId: '',
+        sessionId: requestedSession ?? '',
         ...commonParams,
       });
     }

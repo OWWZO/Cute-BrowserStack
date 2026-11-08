@@ -191,6 +191,7 @@ export interface ToolSessionStopResult {
 
 /** Legacy `session.start` CLI params forwarded by the daemon. */
 export interface SessionStartParams {
+  session_id?: string;
   request_id?: string;
   task_name?: string;
   controller?: ControllerInfo;

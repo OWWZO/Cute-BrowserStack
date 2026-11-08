@@ -187,6 +187,85 @@ async fn invalid_controller_is_rejected_before_browser_selection() {
     handle.shutdown().await;
 }
 
+#[tokio::test]
+async fn invalid_requested_session_id_is_rejected_before_browser_selection() {
+    use serde_json::json;
+
+    let (handle, handler) = controller_daemon().await;
+    for session_id in ["".to_string(), "task\nname".to_string(), "a".repeat(129)] {
+        let error = controller_call(
+            &handler,
+            "invalid-session-id",
+            Method::SessionStart,
+            json!({"session_id": session_id}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+    }
+    assert!(handle.state().sessions.is_empty());
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn caller_supplied_session_id_is_forwarded_and_registered() {
+    use serde_json::{Value, json};
+
+    let (handle, handler) = controller_daemon().await;
+    let mut ws = connect_ext(handle.ws_addr()).await;
+    handshake_as_ext(&mut ws).await;
+
+    let responder = tokio::spawn(async move {
+        let request = next_extension_request(&mut ws).await;
+        assert_eq!(request.method, Method::ToolSessionStart);
+        let params: SessionStartParams =
+            serde_json::from_value(request.params.clone().unwrap()).unwrap();
+        assert_eq!(params.session_id, "task-alpha");
+        send_extension_response(
+            &mut ws,
+            ResponseFrame {
+                id: request.id,
+                body: ResponseBody::Ok(json!({"agent_window_id": 4242})),
+            },
+        )
+        .await;
+        std::future::pending::<()>().await;
+    });
+
+    let reply: Value = controller_call(
+        &handler,
+        "named-start",
+        Method::SessionStart,
+        json!({"session_id":"task-alpha"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["session_id"], "task-alpha");
+
+    let duplicate = controller_call(
+        &handler,
+        "duplicate-start",
+        Method::SessionStart,
+        json!({"session_id":"task-alpha"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(duplicate.code, ErrorCode::InvalidParams);
+    assert!(duplicate.message.contains("already active"));
+
+    let status: StatusResult = serde_json::from_value(
+        controller_call(&handler, "status", Method::SystemStatus, Value::Null)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status.sessions.len(), 1);
+    assert_eq!(status.sessions[0].session_id, "task-alpha");
+
+    responder.abort();
+    handle.shutdown().await;
+}
+
 type TestWs =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 

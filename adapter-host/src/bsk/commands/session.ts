@@ -159,6 +159,7 @@ export async function sessionStartDaemon(
 ): Promise<DaemonSessionStartResult> {
   const controller = controllerOf(args);
   const params: SessionStartParams = {
+    ...(args.sessionId.trim().length === 0 ? {} : { session_id: args.sessionId.trim() }),
     ...(controller === undefined ? {} : { controller }),
     ...(args.incognito ? { incognito: true } : {}),
     ...(args.requestId === undefined ? {} : { request_id: args.requestId }),
@@ -189,6 +190,9 @@ export async function sessionStartTracked(
   }
   const params: SessionStartParams = {
     request_id: args.requestId,
+    ...(args.requestedSessionId === undefined
+      ? {}
+      : { session_id: args.requestedSessionId.trim() }),
     ...(args.taskName === undefined ? {} : { task_name: args.taskName }),
     ...(controller === undefined ? {} : { controller }),
     ...(args.incognito ? { incognito: true } : {}),

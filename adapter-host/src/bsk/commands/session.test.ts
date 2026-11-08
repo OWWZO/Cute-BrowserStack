@@ -121,7 +121,11 @@ describe('session stop/list', () => {
       browser_instance_id: 'b1',
     });
     await sessionStartDaemon(client, { sessionId: 's1', width: 800, height: 600 });
-    expect(client.last(METHODS.sessionStart).params).toEqual({ width: 800, height: 600 });
+    expect(client.last(METHODS.sessionStart).params).toEqual({
+      session_id: 's1',
+      width: 800,
+      height: 600,
+    });
   });
 
   it('sessionStartTracked uses session.start_tracked and forwards recovery fields', async () => {
@@ -130,7 +134,8 @@ describe('session stop/list', () => {
       browser_instance_id: 'b1',
     });
     await sessionStartTracked(client, {
-      sessionId: 'ignored',
+      sessionId: 'ignored-remote-id',
+      requestedSessionId: 'named-task',
       requestId: 'req-1',
       taskName: 'checkout',
       agentName: 'Codex',
@@ -138,10 +143,18 @@ describe('session stop/list', () => {
     });
     expect(client.last(METHODS.sessionStartTracked).params).toEqual({
       request_id: 'req-1',
+      session_id: 'named-task',
       task_name: 'checkout',
       controller: { name: 'Codex' },
       incognito: true,
     });
+
+    await sessionStartTracked(client, {
+      sessionId: 'remote-id',
+      requestId: 'req-remote',
+    });
+    expect(client.last(METHODS.sessionStartTracked).params).not.toHaveProperty('session_id');
+
     await expect(sessionStartTracked(client, { sessionId: 's1' })).rejects.toThrow(
       /request-id/,
     );

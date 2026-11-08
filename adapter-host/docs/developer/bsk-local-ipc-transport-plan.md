@@ -1,6 +1,6 @@
 # BSK TypeScript CLI 本地 IPC 传输开发计划
 
-> 文档状态：Core implementation complete（2026-11-08；本地 IPC + CLI transport 已验证）  
+> 文档状态：Core implementation complete（2026-11-08；本地 IPC + 命名 Session 已验证）
 > 编写日期：2026-11-07  
 > 适用仓库：`Cute-BrowserStack`  
 > 目标组件：`adapter-host`  
@@ -15,6 +15,7 @@
 - `BSK_HOME` / `daemon.json` 发现。
 - Windows named pipe / Unix UDS JSON-line IPC。
 - local `session.start` / `session.stop` / `session.list`。
+- local `session start --session <id>` 由 daemon 原生预留调用方指定的 ID。
 - local `browsers`。
 - local `upload` / `download`。
 - local 模式下拒绝 `cookies` / `frames` / `cdp`。
@@ -24,8 +25,6 @@
 尚未包含：
 
 - daemon 自动启动。
-- local session alias（强制使用调用方 session id）。
-- Rust daemon 源码修改。
 
 ---
 
@@ -74,7 +73,7 @@ Java Agent
 ### 2.2 非目标
 
 - 不调用官方 `bsk.exe`。
-- 不重写 Rust daemon。
+- 不重写 Rust daemon；仅为调用方指定 Session ID 做最小协议扩展。
 - 不把 daemon 逻辑搬到 Java 或 TypeScript。
 - 不修改 Java BSK 网关。
 - 不修改 BSK 浏览器扩展协议。
@@ -196,7 +195,7 @@ OPENCLI_RELAY_BROWSER_ID
 ```powershell
 bsk --transport local status
 bsk --transport local browsers
-bsk --transport local session start --browser <instance-id>
+bsk --transport local --session task-alpha session start --browser <instance-id>
 bsk --transport local navigate https://example.com --session <returned-session-id>
 bsk --transport local observe --session <returned-session-id>
 bsk --transport local session stop <returned-session-id>
@@ -347,13 +346,10 @@ remote：
 
 local：
 
-- daemon 层 `session.start` 不接受 `session_id`。
-- daemon 自己生成 session id。
-- CLI 必须返回 daemon 返回的 `session_id`。
-- `--session` 只用于后续命令，不用于强制指定 local 新会话 id。
-- local 模式对 `session start --session` 的显式输入应给出明确错误，避免假装接受但不生效。
-
-如果未来要求在 local 模式强制指定 session id，需要单独修改 Rust daemon 或增加本地 alias 机制，不放在本期。
+- daemon 层 `session.start` 可选接收 `session_id`。
+- 传入时校验非空、长度和非法控制字符，并在 daemon Session Registry 中原生预留该 ID。
+- 活跃会话 ID 冲突会返回 `invalid_params`，不会覆盖已有会话。
+- 省略 `session_id` 时仍由 daemon 随机生成，保持旧调用兼容。
 
 ### 8.3 能力矩阵
 
@@ -361,7 +357,7 @@ local：
 |---|---|---|---|
 | `status` | 支持 | 支持 | local 使用 `system.status` |
 | `browsers` | 支持 | 支持 | local 使用 `browser.list` |
-| `session start` | 支持 | 支持 | session id 语义不同 |
+| `session start` | 支持 | 支持 | 两端都支持调用方指定 ID |
 | `session stop` | 支持 | 支持 | local 使用 daemon 层 |
 | `session list` | 支持 | 支持 | 都由 daemon/网关方法应答 |
 | 普通 `tool.*` | 支持 | 支持 | 由 daemon 转发扩展 |
@@ -426,7 +422,7 @@ Action: start the local Rust daemon, then retry
 
 - remote 基线测试全部通过。
 - 契约文档列出所有差异。
-- 不修改 Java、Rust daemon 和扩展。
+- 不修改 Java 和扩展；Rust daemon 只增加可选的 `session_id` 入参。
 
 ### P1：连接接口和 CLI 传输选择
 
@@ -476,7 +472,7 @@ Action: start the local Rust daemon, then retry
 - 新增 `SessionStrategy`。
 - local 使用 `session.start` / `session.stop`。
 - remote 保持 `tool.session_start` / `tool.session_stop`。
-- 明确 local session id 由 daemon 分配。
+- 明确 local 可由调用方指定 session id，省略时由 daemon 分配。
 - 增加 `cookies`、`frames`、`cdp` 的 local 拒绝对话。
 - 增加 `handshake` 的 local 拒绝。
 
@@ -618,8 +614,8 @@ Action: start the local Rust daemon, then retry
 
 1. `bsk --transport local status` 能读取本机 daemon 状态。
 2. `bsk --transport local browsers` 能列出本机已连接浏览器。
-3. `bsk --transport local session start` 返回 daemon 分配的 session id。
-4. 使用该 session id 可以执行 `navigate`、`observe`、`click`。
+3. `bsk --transport local --session task-alpha session start` 返回 `task-alpha`。
+4. 使用 `task-alpha` 可以执行 `navigate`、`observe`、`click`。
 5. `bsk --transport local session stop` 正常释放会话和标签页。
 6. local 模式不依赖 Java 网关。
 7. local 模式不启动官方 `bsk.exe`。
@@ -636,7 +632,7 @@ Action: start the local Rust daemon, then retry
 | 风险 | 影响 | 应对 |
 |---|---|---|
 | Windows named pipe `EBUSY` / `EPERM` 行为不一致 | 本地连接不稳定 | 在 Windows 实机最先验证 |
-| local session id 由 daemon 分配 | 与 remote 语义不同 | 明确文档和 CLI 错误 |
+| 活跃 local session id 冲突 | 可能覆盖其它任务 | daemon 预留时原子检查并拒绝重复 ID |
 | Rust daemon 方法表随版本变化 | TS 协议漂移 | 保留 `methods.test.ts` 源码 diff |
 | local 模式没有自动启动 | daemon 未运行时直接失败 | 提供清晰启动提示 |
 | Cute 扩展专属方法被误用 | Rust daemon 解析失败 | 能力矩阵提前拒绝 |

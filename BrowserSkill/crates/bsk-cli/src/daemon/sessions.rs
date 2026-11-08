@@ -37,12 +37,40 @@ impl SessionId {
             .collect();
         SessionId(s)
     }
+
+    /// Accept a caller-supplied session id while keeping it safe for logs,
+    /// audit records, and the extension's string-keyed session registry.
+    pub fn requested(value: &str) -> Result<Self, RequestedSessionIdError> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(RequestedSessionIdError::Empty);
+        }
+        if value.chars().count() > MAX_REQUESTED_SESSION_ID_CHARS {
+            return Err(RequestedSessionIdError::TooLong);
+        }
+        if value.chars().any(char::is_control) {
+            return Err(RequestedSessionIdError::ControlCharacter);
+        }
+        Ok(SessionId(value.to_string()))
+    }
 }
 
 impl std::fmt::Display for SessionId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+const MAX_REQUESTED_SESSION_ID_CHARS: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RequestedSessionIdError {
+    #[error("session id must not be empty")]
+    Empty,
+    #[error("session id must contain at most 128 characters")]
+    TooLong,
+    #[error("session id must not contain control characters")]
+    ControlCharacter,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +281,40 @@ impl SessionRegistry {
             return Some(candidate);
         }
         None
+    }
+
+    /// Reserve an exact caller-supplied id. A live id is never overwritten;
+    /// a stopped id may be reused, which clears its old end tombstone.
+    pub fn reserve_requested_id(
+        &self,
+        candidate: SessionId,
+        browser_id: BrowserId,
+        now_ms_fn: impl Fn() -> i64,
+    ) -> bool {
+        let mut guard = self.inner.lock().expect("session registry poisoned");
+        if guard.contains_key(&candidate) {
+            return false;
+        }
+        self.ended
+            .lock()
+            .expect("session end registry poisoned")
+            .remove(&candidate);
+        guard.insert(
+            candidate.clone(),
+            Session {
+                controller: None,
+                interaction: None,
+                id: candidate.clone(),
+                browser_id,
+                agent_window_id: None,
+                created_at_ms: now_ms_fn(),
+            },
+        );
+        self.last_activity
+            .lock()
+            .expect("session activity registry poisoned")
+            .insert(candidate, SessionActivity::default());
+        true
     }
 
     /// Replace a previously [`reserve_id`](Self::reserve_id) placeholder
@@ -539,6 +601,8 @@ pub enum StartSessionError {
     },
     #[error("could not allocate a fresh session id after many tries")]
     IdExhausted,
+    #[error("session id '{session_id}' is already active")]
+    IdAlreadyExists { session_id: SessionId },
     #[error("session creation timed out waiting for extension")]
     Timeout,
     #[error("session creation was cancelled")]
@@ -565,6 +629,7 @@ impl StartSessionError {
             StartSessionError::BrowserNotFound { .. } => "not_found",
             StartSessionError::AmbiguousBrowserLabel { .. } => "invalid_params",
             StartSessionError::IdExhausted => "protocol_error",
+            StartSessionError::IdAlreadyExists { .. } => "invalid_params",
             StartSessionError::Timeout => "timeout",
             StartSessionError::Cancelled => "cancelled",
             StartSessionError::CleanupFailed { .. } => "protocol_error",
@@ -630,7 +695,7 @@ pub async fn start_session(
     registry: &Arc<BrowserRegistry>,
     sessions: &Arc<SessionRegistry>,
     queues: &Arc<ToolQueueRegistry>,
-    requested: Option<&str>,
+    requested_browser: Option<&str>,
     window: AgentWindowOptions,
     connect_wait: Duration,
     timeout_dur: Duration,
@@ -640,7 +705,8 @@ pub async fn start_session(
         registry,
         sessions,
         queues,
-        requested,
+        requested_browser,
+        None,
         window,
         connect_wait,
         timeout_dur,
@@ -658,14 +724,15 @@ pub(crate) async fn start_session_recoverable(
     registry: &Arc<BrowserRegistry>,
     sessions: &Arc<SessionRegistry>,
     queues: &Arc<ToolQueueRegistry>,
-    requested: Option<&str>,
+    requested_browser: Option<&str>,
+    requested_session_id: Option<SessionId>,
     window: AgentWindowOptions,
     connect_wait: Duration,
     timeout_dur: Duration,
     cancel: Option<AbortToken>,
     preserve_cleanup: bool,
 ) -> Result<Session, StartSessionError> {
-    let selection = registry.select_with_connect_wait(requested, connect_wait);
+    let selection = registry.select_with_connect_wait(requested_browser, connect_wait);
     tokio::pin!(selection);
     let selected = match cancel.as_ref() {
         Some(token) => tokio::select! {
@@ -717,9 +784,19 @@ pub(crate) async fn start_session_recoverable(
             })),
         }));
     }
-    let session_id = sessions
-        .reserve_id(client.id.clone(), SESSION_ID_MAX_RESERVE_ATTEMPTS, now_ms)
-        .ok_or(StartSessionError::IdExhausted)?;
+    let session_id = match requested_session_id {
+        Some(candidate) => {
+            if !sessions.reserve_requested_id(candidate.clone(), client.id.clone(), now_ms) {
+                return Err(StartSessionError::IdAlreadyExists {
+                    session_id: candidate,
+                });
+            }
+            candidate
+        }
+        None => sessions
+            .reserve_id(client.id.clone(), SESSION_ID_MAX_RESERVE_ATTEMPTS, now_ms)
+            .ok_or(StartSessionError::IdExhausted)?,
+    };
     if preserve_cleanup {
         sessions.starting.lock().unwrap().insert(session_id.clone());
     }
@@ -1277,6 +1354,7 @@ mod link_tests {
                     &sessions,
                     &queues,
                     None,
+                    None,
                     AgentWindowOptions {
                         size: None,
                         focused: Some(false),
@@ -1611,5 +1689,51 @@ mod ended_tombstone_tests {
             "tombstone map must stay bounded, got {}",
             guarded.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod requested_session_id_tests {
+    use super::*;
+
+    #[test]
+    fn requested_ids_are_trimmed_and_allow_unicode_task_names() {
+        assert_eq!(
+            SessionId::requested("  task-淘宝比价  ").unwrap(),
+            SessionId("task-淘宝比价".into())
+        );
+    }
+
+    #[test]
+    fn requested_ids_reject_empty_control_and_oversized_values() {
+        assert_eq!(
+            SessionId::requested("   "),
+            Err(RequestedSessionIdError::Empty)
+        );
+        assert_eq!(
+            SessionId::requested("task\nname"),
+            Err(RequestedSessionIdError::ControlCharacter)
+        );
+        assert_eq!(
+            SessionId::requested(&"a".repeat(MAX_REQUESTED_SESSION_ID_CHARS + 1)),
+            Err(RequestedSessionIdError::TooLong)
+        );
+    }
+
+    #[test]
+    fn requested_id_cannot_replace_a_live_session_but_can_be_reused_after_stop() {
+        let registry = SessionRegistry::new();
+        let browser = BrowserId("browser".into());
+        let id = SessionId("task-alpha".into());
+
+        assert!(registry.reserve_requested_id(id.clone(), browser.clone(), || 1));
+        assert!(!registry.reserve_requested_id(id.clone(), browser.clone(), || 2));
+
+        registry.remember_end(&id, crate::rpc_reason::SESSION_WINDOW_CLOSED);
+        registry.remove(&id);
+        assert!(registry.end_info(&id).is_some());
+
+        assert!(registry.reserve_requested_id(id.clone(), browser, || 3));
+        assert!(registry.end_info(&id).is_none());
     }
 }

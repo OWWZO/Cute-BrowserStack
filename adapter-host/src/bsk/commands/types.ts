@@ -355,6 +355,8 @@ export interface CdpArgs extends SessionScopedArgs {
 
 export interface SessionStartArgs {
   sessionId: string;
+  /** Daemon-local exact id; omitted for remote recoverable starts. */
+  requestedSessionId?: string;
   agentName?: string;
   project?: string;
   controllerColor?: string;

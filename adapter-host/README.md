@@ -208,25 +208,26 @@ $env:BSK_HOME = "$env:USERPROFILE\.bsk"
 
 node dist/src/bsk-cli.js --transport local status --json
 node dist/src/bsk-cli.js --transport local browsers --json
-node dist/src/bsk-cli.js --transport local session start --json
-node dist/src/bsk-cli.js --transport local navigate https://example.com --session <returned-id>
-node dist/src/bsk-cli.js --transport local observe --session <returned-id>
-node dist/src/bsk-cli.js --transport local session stop <returned-id>
+node dist/src/bsk-cli.js --transport local --session task-alpha session start --json
+node dist/src/bsk-cli.js --transport local --session task-alpha navigate https://example.com
+node dist/src/bsk-cli.js --transport local --session task-alpha observe
+node dist/src/bsk-cli.js --transport local session stop task-alpha
 ```
 
 Local mode uses `session.start` / `session.stop` instead of the extension-level
 `tool.session_start` / `tool.session_stop`, because the Rust daemon owns the
-local session registry. A local `session start` returns the daemon-allocated
-session id; pass that id to subsequent commands. `--daemon-socket <path>` can
-override `daemon.json.sock_path` for test or custom deployments.
+local session registry. Pass `--session <id>` to `session start` to reserve that
+exact id in the daemon; omitting it keeps the daemon-generated id behavior.
+`--daemon-socket <path>` can override `daemon.json.sock_path` for test or custom
+deployments.
 
 `cookies`, `frames`, and `cdp` remain remote-only because they are Cute
 extension methods, not upstream BSK daemon methods. Local `upload` and
 `download` use the daemon's transfer methods and require `--transport local`.
 
-`bsk-cli` treats `--session` as a **root** option (`bsk-cli --session s1 click @e3`), and the host injects it via `OPENCLI_BSK_SESSION_ID`. Root options written after the subcommand (`bsk-cli click @e3 --session s1`) are hoisted before parsing, so both orders work. In remote mode sessions live in the extension's in-memory `SessionManager`, so they vanish on extension reconnect; when a command fails with `not_found: session <id> unknown`, `bsk-cli` starts the session (`tool.session_start`) once and retries. In local mode the Rust daemon owns session ids, so `session start` must omit `--session` and the returned id becomes the stable identity for later commands.
+`bsk-cli` treats `--session` as a **root** option (`bsk-cli --session s1 click @e3`), and the host injects it via `OPENCLI_BSK_SESSION_ID`. Root options written after the subcommand (`bsk-cli click @e3 --session s1`) are hoisted before parsing, so both orders work. In remote mode sessions live in the extension's in-memory `SessionManager`, so they vanish on extension reconnect; when a command fails with `not_found: session <id> unknown`, `bsk-cli` starts the session (`tool.session_start`) once and retries. In local mode the Rust daemon owns the registry, and `session start --session <id>` reserves that exact id; callers can reuse the same id for subsequent commands.
 
-`browser.list` is answered **by the gateway**, not forwarded: it is a daemon-level method and the extension does not implement it (forwarding would return `unknown_method`). `session.start` / `session.stop` are daemon-level too, so `bsk-cli session start|stop` use the extension-level `tool.session_start` / `tool.session_stop` instead.
+`browser.list` is answered **by the gateway**, not forwarded: it is a daemon-level method and the extension does not implement it (forwarding would return `unknown_method`). `session.start` / `session.stop` are daemon-level locally; remote `bsk-cli session start|stop` continue to use the extension-level `tool.session_start` / `tool.session_stop`.
 
 For the 0.4.2 command surface, shared-control semantics, and recovery rules, see
 [`docs/developer/browserskill-0.4.2-adapter.md`](docs/developer/browserskill-0.4.2-adapter.md).

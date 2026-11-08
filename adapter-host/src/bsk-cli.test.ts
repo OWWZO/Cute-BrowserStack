@@ -869,14 +869,23 @@ describe('bsk local transport', () => {
     });
   });
 
-  it('rejects a caller-chosen session id on local session start', async () => {
+  it('forwards a caller-chosen session id on local session start', async () => {
     const client = new FakeClient();
+    client.onCall = async (method) => {
+      expect(method).toBe(METHODS.sessionStart);
+      return {
+        session_id: 'task-alpha',
+        browser_instance_id: 'browser-1',
+        agent_window_id: 7,
+      };
+    };
     const program = buildBskCli({ client });
 
-    await expect(
-      parse(program, ['--transport', 'local', '--session', 'mine', 'session', 'start']),
-    ).rejects.toThrow(/allocates the session id/);
-    expect(client.calls).toEqual([]);
+    await parse(program, [
+      '--transport', 'local', '--session', 'task-alpha', 'session', 'start',
+    ]);
+
+    expect(client.calls[0]?.params).toMatchObject({ session_id: 'task-alpha' });
   });
 
   it('uses daemon-level session.stop locally', async () => {

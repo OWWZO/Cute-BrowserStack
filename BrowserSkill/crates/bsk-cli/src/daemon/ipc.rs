@@ -1151,6 +1151,8 @@ fn tool_dispatch_transport_timeout(method: &Method, params: &Value) -> Result<Du
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CliSessionStartParams {
     #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
     pub controller: Option<bsk_protocol::tools::ControllerInfo>,
     #[serde(default)]
     pub incognito: bool,
@@ -1272,6 +1274,7 @@ pub(super) async fn handle_session_start(
     let cancel = abort_guard.token().clone();
     let params: CliSessionStartParams = if params.is_null() {
         CliSessionStartParams {
+            session_id: None,
             controller: None,
             incognito: false,
             browser_instance_id: None,
@@ -1293,6 +1296,16 @@ pub(super) async fn handle_session_start(
             data: None,
         })?;
     }
+    let requested_session_id = params
+        .session_id
+        .as_deref()
+        .map(super::sessions::SessionId::requested)
+        .transpose()
+        .map_err(|err| RpcError {
+            code: ErrorCode::InvalidParams,
+            message: err.to_string(),
+            data: None,
+        })?;
     // `--width` without `--height` (or vice versa) is rejected: the
     // extension only accepts a complete size pair.
     let window_size = match (params.width, params.height) {
@@ -1311,6 +1324,7 @@ pub(super) async fn handle_session_start(
         &state.sessions,
         &state.tool_queues,
         params.browser_instance_id.as_deref(),
+        requested_session_id,
         AgentWindowOptions {
             controller: params.controller,
             incognito: params.incognito,
@@ -1352,6 +1366,7 @@ fn map_start_error(err: StartSessionError) -> RpcError {
         StartSessionError::BrowserNotFound { .. } => ErrorCode::NotFound,
         StartSessionError::AmbiguousBrowserLabel { .. } => ErrorCode::InvalidParams,
         StartSessionError::IdExhausted => ErrorCode::ProtocolError,
+        StartSessionError::IdAlreadyExists { .. } => ErrorCode::InvalidParams,
         StartSessionError::Timeout => ErrorCode::Timeout,
         StartSessionError::Cancelled => ErrorCode::Cancelled,
         StartSessionError::CleanupFailed { .. } => ErrorCode::ProtocolError,
@@ -2569,6 +2584,7 @@ mod selector_miss_payload_tests {
             &sessions,
             &queues,
             Some("no-such-browser"),
+            None,
             AgentWindowOptions::default(),
             Duration::from_secs(1),
             Duration::from_secs(1),
