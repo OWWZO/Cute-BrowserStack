@@ -82,6 +82,8 @@ export interface ClickArgs extends InteractionTargetArgs {
   clickCount?: number;
   /** `"alt,ctrl"` or an already-parsed array. */
   modifiers?: string | KeyModifier[];
+  /** Click only when a checkable control is not already in this state. */
+  desiredChecked?: boolean;
 }
 
 export interface HoverArgs extends InteractionTargetArgs {
@@ -345,7 +347,7 @@ export interface ConsoleArgs extends NetworkArgs {
   includeStack?: boolean;
 }
 
-// ── primitives.ts (extension-only: cookies / frames / cdp) ──────────────────
+// ── primitives.ts (cookies / frames / cdp) ──────────────────────────────────
 
 export interface CookiesArgs extends SessionScopedArgs {
   /** Cookie domain filter. */

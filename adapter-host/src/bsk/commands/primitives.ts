@@ -3,8 +3,8 @@
  * bsk protocol has no shape for.
  *
  * These mirror the OpenCLI extension's `cookies` / `frames` / `cdp` actions.
- * They are extension-level `tool.*` methods: the Java gateway forwards unknown
- * `tool.*` frames verbatim, so nothing on the gateway side is involved.
+ * Both the extension and the local Rust daemon understand these `tool.*`
+ * methods; the Java gateway forwards unknown `tool.*` frames verbatim.
  */
 
 import { EXTENSION_METHODS } from '../methods.js';

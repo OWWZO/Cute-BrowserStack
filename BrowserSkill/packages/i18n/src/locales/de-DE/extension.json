@@ -178,6 +178,7 @@
     "session": "Sitzung",
     "holdController": "{{name}} pausieren",
     "resumeController": "{{name}} fortsetzen",
+    "takeOver": "Übernehmen",
     "status": "Agent steuert",
     "interrupt": "Unterbrechen",
     "interrupting": "Wird unterbrochen…"

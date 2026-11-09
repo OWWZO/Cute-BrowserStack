@@ -317,6 +317,11 @@ export interface NetworkEntry {
   resource_type?: string;
   error_text?: string;
   timestamp?: number;
+  /** Bounded text response body captured after `Network.loadingFinished`. */
+  response_preview?: string;
+  response_preview_truncated?: boolean;
+  /** Original response body length in characters before preview truncation. */
+  response_body_full_size?: number;
   truncated: boolean;
 }
 
@@ -606,6 +611,7 @@ export interface ClickParams {
   click_count?: number;
   modifiers?: KeyModifier[];
   timeout_ms?: number;
+  desired_checked?: boolean;
 }
 
 export interface ClickResult {
@@ -615,6 +621,9 @@ export interface ClickResult {
   x: number;
   y: number;
   dialogs?: JavaScriptDialogInfo[];
+  checked?: boolean;
+  changed?: boolean;
+  kind?: string;
 }
 
 export interface HoverParams {

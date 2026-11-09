@@ -108,6 +108,8 @@ export interface IPage {
   /** Pure client-side sleep (bare setTimeout, no page evaluation). */
   sleep(seconds: number): Promise<void>;
   waitForDownload?(pattern?: string, timeoutMs?: number): Promise<BrowserDownloadWaitResult>;
+  /** Click a download trigger and transfer the completed file through BSK. */
+  download?(ref: string, opts?: { timeoutMs?: number }): Promise<BrowserDownloadWaitResult>;
   tabs(): Promise<any>;
   closeTab?(target?: number | string): Promise<void>;
   newTab?(url?: string): Promise<string | undefined>;

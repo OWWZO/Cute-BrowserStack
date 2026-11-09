@@ -35,6 +35,29 @@
         "null"
       ]
     },
+    "response_body_full_size": {
+      "description": "Original response body length in characters before truncation.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "response_preview": {
+      "description": "Bounded text response body captured after `Network.loadingFinished`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "response_preview_truncated": {
+      "description": "True when `response_preview` is a prefix of the original body.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "sequence": {
       "type": "integer",
       "format": "uint64",

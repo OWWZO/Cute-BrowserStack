@@ -100,6 +100,93 @@ describe("modifiersBitfield", () => {
 });
 
 describe("handleClick", () => {
+  it("checks only when needed and verifies the checked state", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    const ctx = await sm.start("aa11");
+    ctx.refStore.set("e3", 1234, { tabId: 4 });
+    let stateReads = 0;
+    const fake = makeFakeCdp({
+      "DOM.scrollIntoViewIfNeeded": () => ({}),
+      "DOM.getContentQuads": () => ({ quads: [[10, 20, 110, 20, 110, 60, 10, 60]] }),
+      "DOM.resolveNode": () => ({ object: { objectId: "checkbox-object" } }),
+      "Runtime.callFunctionOn": () => {
+        stateReads += 1;
+        return {
+          result: {
+            value: {
+              ok: true,
+              checked: stateReads > 1,
+              disabled: false,
+              kind: "checkbox",
+            },
+          },
+        };
+      },
+      "Runtime.releaseObject": () => ({}),
+      "Input.dispatchMouseEvent": () => ({}),
+    });
+
+    const result = await handleClick(
+      sm,
+      { session_id: "aa11", ref: "e3", desired_checked: true },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi },
+    );
+
+    if ("code" in result) throw new Error(`unexpected error: ${JSON.stringify(result)}`);
+    expect(result).toMatchObject({ checked: true, changed: true, kind: "checkbox" });
+    expect(stateReads).toBe(2);
+    expect(fake.sent.filter((call) => call.method === "Input.dispatchMouseEvent")).toHaveLength(3);
+  });
+
+  it("does not click a control that already matches the requested checked state", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    const ctx = await sm.start("aa11");
+    ctx.refStore.set("e3", 1234, { tabId: 4 });
+    const fake = makeFakeCdp({
+      "DOM.scrollIntoViewIfNeeded": () => ({}),
+      "DOM.getContentQuads": () => ({ quads: [[10, 20, 110, 20, 110, 60, 10, 60]] }),
+      "DOM.resolveNode": () => ({ object: { objectId: "checkbox-object" } }),
+      "Runtime.callFunctionOn": () => ({
+        result: { value: { ok: true, checked: false, disabled: false, kind: "checkbox" } },
+      }),
+      "Runtime.releaseObject": () => ({}),
+    });
+
+    const result = await handleClick(
+      sm,
+      { session_id: "aa11", ref: "e3", desired_checked: false },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi },
+    );
+
+    if ("code" in result) throw new Error(`unexpected error: ${JSON.stringify(result)}`);
+    expect(result).toMatchObject({ checked: false, changed: false, kind: "checkbox" });
+    expect(fake.sent.filter((call) => call.method === "Input.dispatchMouseEvent")).toHaveLength(0);
+  });
+
+  it("rejects unchecking a radio without dispatching input", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    const ctx = await sm.start("aa11");
+    ctx.refStore.set("e3", 1234, { tabId: 4 });
+    const fake = makeFakeCdp({
+      "DOM.scrollIntoViewIfNeeded": () => ({}),
+      "DOM.getContentQuads": () => ({ quads: [[10, 20, 110, 20, 110, 60, 10, 60]] }),
+      "DOM.resolveNode": () => ({ object: { objectId: "radio-object" } }),
+      "Runtime.callFunctionOn": () => ({
+        result: { value: { ok: true, checked: true, disabled: false, kind: "radio" } },
+      }),
+      "Runtime.releaseObject": () => ({}),
+    });
+
+    const result = await handleClick(
+      sm,
+      { session_id: "aa11", ref: "e3", desired_checked: false },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi },
+    );
+
+    expect(result).toMatchObject({ code: "invalid_params" });
+    expect(fake.sent.filter((call) => call.method === "Input.dispatchMouseEvent")).toHaveLength(0);
+  });
+
   it("rejects when neither ref nor selector is given", async () => {
     const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
     await sm.start("aa11");
@@ -163,6 +250,8 @@ describe("handleClick", () => {
       "DOM.getContentQuads": () => ({ quads: [[10, 20, 110, 20, 110, 60, 10, 60]] }),
       "Input.dispatchMouseEvent": () => ({}),
     });
+    const agentCursor = vi.fn();
+    const agentTaskState = vi.fn();
     const res = await handleClick(
       sm,
       {
@@ -172,7 +261,7 @@ describe("handleClick", () => {
         click_count: 2,
         modifiers: ["ctrl", "shift"],
       },
-      { cdp: fake.cdp, tabsApi: fake.tabsApi },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi, agentCursor, agentTaskState },
     );
     if ("code" in res) throw new Error(`unexpected error: ${JSON.stringify(res)}`);
     expect(res.tab_id).toBe(4);
@@ -188,6 +277,19 @@ describe("handleClick", () => {
         { type: "mouseReleased", x: 60, y: 40, button: "left", clickCount, modifiers: 2 | 8 },
       ]),
     ]);
+    expect(agentCursor).toHaveBeenCalledOnce();
+    expect(agentCursor).toHaveBeenCalledWith(4, "aa11", {
+      action: "click",
+      x: 60,
+      y: 40,
+    });
+    expect(agentTaskState).toHaveBeenCalledOnce();
+    expect(agentTaskState).toHaveBeenCalledWith(4, "aa11", {
+      state: "Clicking element",
+    });
+    expect(agentTaskState.mock.invocationCallOrder[0]).toBeLessThan(
+      agentCursor.mock.invocationCallOrder[0],
+    );
   });
 
   it.each([
@@ -1258,6 +1360,7 @@ describe("handleHover", () => {
       },
       "Input.dispatchMouseEvent": () => ({}),
     });
+    const agentCursor = vi.fn();
 
     const res = await handleHover(
       sm,
@@ -1267,6 +1370,7 @@ describe("handleHover", () => {
         tabsApi: fake.tabsApi,
         bypassOverlay,
         keepOverlayBypassAfterHover: true,
+        agentCursor,
       },
     );
 
@@ -1274,6 +1378,11 @@ describe("handleHover", () => {
     expect(res).toMatchObject({ tab_id: 4, used_ref: "e3", x: 60, y: 40 });
     expect(bypassOverlay).toHaveBeenCalledTimes(1);
     expect(bypassOverlay).toHaveBeenCalledWith(4, true);
+    expect(agentCursor).toHaveBeenCalledWith(4, "aa11", {
+      action: "move",
+      x: 60,
+      y: 40,
+    });
   });
 });
 
@@ -1284,6 +1393,7 @@ describe("handleFocus and handleBlur", () => {
     ctx.refStore.set("e3", 1234, { tabId: 4 });
     const fake = makeFakeCdp({
       "DOM.scrollIntoViewIfNeeded": () => ({}),
+      "DOM.getContentQuads": () => ({ quads: [[10, 20, 110, 20, 110, 60, 10, 60]] }),
       "DOM.focus": () => ({}),
       "DOM.resolveNode": () => ({ object: { objectId: "focus-target" } }),
       "Runtime.callFunctionOn": () => ({ result: { value: true } }),
@@ -1490,16 +1600,19 @@ describe("handleFill", () => {
         node: { backendNodeId: 555, nodeName: "INPUT", attributes: ["type", "text"] },
       }),
       "DOM.scrollIntoViewIfNeeded": () => ({}),
+      "DOM.getBoxModel": () => ({ model: { content: [10, 20, 110, 20, 110, 60, 10, 60] } }),
+      "DOM.getContentQuads": () => ({ quads: [[10, 20, 110, 20, 110, 60, 10, 60]] }),
       "DOM.focus": () => ({}),
       "DOM.resolveNode": () => ({ object: { objectId: "obj-1" } }),
       "Runtime.callFunctionOn": successfulFillScript,
       "Runtime.releaseObject": () => ({}),
       "Input.insertText": () => ({}),
     });
+    const agentCursor = vi.fn();
     const res = await handleFill(
       sm,
       { session_id: "aa11", ref: "e1", value: "hello" },
-      { cdp: fake.cdp, tabsApi: fake.tabsApi },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi, agentCursor },
     );
     if ("code" in res) throw new Error(`unexpected error: ${JSON.stringify(res)}`);
     expect(res.value_length).toBe(5);
@@ -1510,6 +1623,13 @@ describe("handleFill", () => {
     // Foreground replacement needs no extra caret-positioning round trip.
     const callFns = fake.sent.filter((c) => c.method === "Runtime.callFunctionOn");
     expect(callFns).toHaveLength(5);
+    await vi.waitFor(() =>
+      expect(agentCursor).toHaveBeenCalledWith(4, "aa11", {
+        action: "fill",
+        x: 60,
+        y: 40,
+      }),
+    );
   });
 
   it("passes clear_before=false to preparation and verifies the result", async () => {

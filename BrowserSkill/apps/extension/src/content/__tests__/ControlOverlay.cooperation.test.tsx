@@ -58,7 +58,9 @@ describe("ControlOverlay cooperation", () => {
     expect(container.querySelector('[data-slot="control-overlay-card"]')).toBeNull();
     const resume = mode === "human" || mode === "held";
     const action = getByRole("button", {
-      name: i18n.t(resume ? "cooperation.resume" : "cooperation.hold", { ns: "extension" }),
+      name: i18n.t(resume ? "cooperation.resume" : "controlOverlay.takeOver", {
+        ns: "extension",
+      }),
     }) as HTMLButtonElement;
     expect(getByRole("status").textContent).toContain(
       i18n.t(`cooperation.${mode}`, { ns: "extension" }),
@@ -77,7 +79,7 @@ describe("ControlOverlay cooperation", () => {
         action: resume ? "resume" : "hold",
       });
     }
-    fireEvent.click(getByRole("button", { name: "停止任务" }));
+    fireEvent.click(getByRole("button", { name: "终止任务" }));
     expect(onStop).toHaveBeenCalledTimes(1);
   });
 
@@ -132,7 +134,7 @@ describe("ControlOverlay cooperation", () => {
     fireEvent.click(action);
     expect(action.disabled).toBe(true);
     fireEvent.click(action);
-    fireEvent.click(getByRole("button", { name: "停止任务" }));
+    fireEvent.click(getByRole("button", { name: "终止任务" }));
     expect(sendMessage).toHaveBeenCalledTimes(1);
     expect(onStop).toHaveBeenCalledTimes(1);
     await act(async () => finish());

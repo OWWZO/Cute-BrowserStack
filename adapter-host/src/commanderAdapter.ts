@@ -31,11 +31,17 @@ import {
   EXIT_CODES,
   toEnvelope,
 } from './errors.js';
+import type { BrowserBackend } from './page/index.js';
 
 /**
  * Register a single CliCommand as a Commander subcommand.
  */
-export function registerCommandToProgram(siteCmd: Command, cmd: CliCommand): void {
+export function registerCommandToProgram(
+  siteCmd: Command,
+  cmd: CliCommand,
+  browserBackend?: BrowserBackend,
+): void {
+  const binary = browserBackend === 'bsk' ? 'bsk' : 'opencli';
   if (siteCmd.commands.some((c: Command) => c.name() === cmd.name)) return;
 
   const subCmd = siteCmd.command(cmd.name).description(formatSiteCommandDescription(cmd));
@@ -70,11 +76,11 @@ export function registerCommandToProgram(siteCmd: Command, cmd: CliCommand): voi
   const originalHelpInformation = subCmd.helpInformation.bind(subCmd);
   subCmd.helpInformation = ((contextOptions?: unknown) => {
     const format = getRequestedHelpFormat();
-    if (format) return renderStructuredHelp(commandHelpData(cmd), format);
+    if (format) return renderStructuredHelp(commandHelpData(cmd, binary), format);
     // Keep a fallback reference so future Commander upgrades still initialize
     // internal help state before we render the cleaner grouped command help.
     void originalHelpInformation(contextOptions as never);
-    return formatCommandHelpText(cmd);
+    return formatCommandHelpText(cmd, binary);
   }) as Command['helpInformation'];
 
   subCmd.action(async (...actionArgs: unknown[]) => {
@@ -109,10 +115,20 @@ export function registerCommandToProgram(siteCmd: Command, cmd: CliCommand): voi
       const kwargs = prepareCommandArgs(cmd, rawKwargs);
 
       const verbose = optionsRecord.verbose === true;
-      let format = typeof optionsRecord.format === 'string' ? optionsRecord.format : 'table';
-      const formatExplicit = subCmd.getOptionValueSource('format') === 'cli';
-      if (verbose) process.env.OPENCLI_VERBOSE = '1';
       const globals = typeof subCmd.optsWithGlobals === 'function' ? subCmd.optsWithGlobals() as Record<string, unknown> : {};
+      let format = typeof optionsRecord.format === 'string' ? optionsRecord.format : 'table';
+      let formatExplicit = subCmd.getOptionValueSource('format') === 'cli';
+      const rootFormatSource = siteCmd.parent?.getOptionValueSource('format');
+      if (
+        !formatExplicit
+        && rootFormatSource === 'cli'
+        && typeof globals.format === 'string'
+        && globals.format.trim()
+      ) {
+        format = globals.format.trim();
+        formatExplicit = true;
+      }
+      if (verbose) process.env.OPENCLI_VERBOSE = '1';
       const result = await executeCommand(cmd, kwargs, verbose, {
         prepared: true,
         ...(typeof globals.profile === 'string' && globals.profile.trim() ? { profile: globals.profile.trim() } : {}),
@@ -120,6 +136,7 @@ export function registerCommandToProgram(siteCmd: Command, cmd: CliCommand): voi
         ...(cmd.browser && typeof optionsRecord.window === 'string' ? { windowMode: optionsRecord.window } : {}),
         ...(cmd.browser && typeof optionsRecord.siteSession === 'string' ? { siteSession: optionsRecord.siteSession } : {}),
         ...(cmd.browser && typeof optionsRecord.keepTab === 'string' ? { keepTab: optionsRecord.keepTab } : {}),
+        ...(browserBackend ? { browserBackend } : {}),
       });
       if (result === null || result === undefined) {
         return;
@@ -143,7 +160,7 @@ export function registerCommandToProgram(siteCmd: Command, cmd: CliCommand): voi
         footerExtra: resolved.footerExtra?.(kwargs),
       });
     } catch (err) {
-      renderError(err, fullName(cmd), optionsRecord.verbose === true, optionsRecord.trace);
+      renderError(err, fullName(cmd), optionsRecord.verbose === true, optionsRecord.trace, binary);
       process.exitCode = resolveExitCode(err);
     }
   });
@@ -159,15 +176,26 @@ function resolveExitCode(err: unknown): number {
 // ── Error rendering ─────────────────────────────────────────────────────────
 
 /** Emit AutoFix hint for repairable adapter errors (skipped if trace already exported). */
-function emitAutoFixHint(envelope: string, cmdName: string, traceMode: unknown): string {
+function emitAutoFixHint(
+  envelope: string,
+  cmdName: string,
+  traceMode: unknown,
+  binary: string,
+): string {
   if (traceMode === 'on' || traceMode === 'retain-on-failure') return envelope;
   const runnable = cmdName.replace('/', ' ');
   return envelope
     + `# AutoFix: re-run with --trace=retain-on-failure for trace artifact\n`
-    + `# opencli ${runnable} --trace retain-on-failure\n`;
+    + `# ${binary} ${runnable} --trace retain-on-failure\n`;
 }
 
-function renderError(err: unknown, cmdName: string, verbose: boolean, traceMode?: unknown): void {
+function renderError(
+  err: unknown,
+  cmdName: string,
+  verbose: boolean,
+  traceMode: unknown,
+  binary: string,
+): void {
   const envelope = toEnvelope(err);
 
   // In verbose mode, include stack trace for debugging
@@ -180,7 +208,7 @@ function renderError(err: unknown, cmdName: string, verbose: boolean, traceMode?
   // Append AutoFix hint for repairable errors
   const code = envelope.error.code;
   if (code === 'SELECTOR' || code === 'EMPTY_RESULT' || code === 'ADAPTER_LOAD' || code === 'UNKNOWN') {
-    output = emitAutoFixHint(output, cmdName, traceMode);
+    output = emitAutoFixHint(output, cmdName, traceMode, binary);
   }
 
   process.stderr.write(output);
@@ -192,6 +220,7 @@ function renderError(err: unknown, cmdName: string, verbose: boolean, traceMode?
 export function registerAllCommands(
   program: Command,
   siteGroups: Map<string, Command>,
+  browserBackend?: BrowserBackend,
 ): string[] {
   const seen = new Set<CliCommand>();
   const commandsBySite = new Map<string, CliCommand[]>();
@@ -210,18 +239,19 @@ export function registerAllCommands(
       siteGroups.set(site, siteCmd);
     }
     for (const cmd of commands) {
-      registerCommandToProgram(siteCmd, cmd);
+      registerCommandToProgram(siteCmd, cmd, browserBackend);
     }
     const commandTerms = new Map(commands.map(cmd => [cmd.name, formatCommandListTerm(cmd)]));
     siteCmd.configureHelp({
       subcommandTerm: command => commandTerms.get(command.name()) ?? command.name(),
     });
     const originalSiteHelpInformation = siteCmd.helpInformation.bind(siteCmd);
+    const binary = browserBackend === 'bsk' ? 'bsk' : 'opencli';
     siteCmd.helpInformation = ((contextOptions?: unknown) => {
       const format = getRequestedHelpFormat();
-      if (format) return renderStructuredHelp(siteHelpData(site, commands), format);
+      if (format) return renderStructuredHelp(siteHelpData(site, commands, binary), format);
       void originalSiteHelpInformation(contextOptions as never);
-      return formatSiteHelpText(site, commands);
+      return formatSiteHelpText(site, commands, binary);
     }) as Command['helpInformation'];
   }
   return [...commandsBySite.keys()].sort((a, b) => a.localeCompare(b));

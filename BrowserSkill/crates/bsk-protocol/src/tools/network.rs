@@ -53,6 +53,15 @@ pub struct NetworkEntry {
     pub error_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<f64>,
+    /// Bounded text response body captured after `Network.loadingFinished`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_preview: Option<String>,
+    /// True when `response_preview` is a prefix of the original body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_preview_truncated: Option<bool>,
+    /// Original response body length in characters before truncation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_body_full_size: Option<u64>,
     #[serde(default)]
     pub truncated: bool,
 }
@@ -107,6 +116,9 @@ mod tests {
                     resource_type: Some("Fetch".into()),
                     error_text: None,
                     timestamp: Some(1234.5),
+                    response_preview: Some(r#"{"ok":true}"#.into()),
+                    response_preview_truncated: Some(false),
+                    response_body_full_size: Some(11),
                     truncated: false,
                 },
                 NetworkEntry {
@@ -120,6 +132,9 @@ mod tests {
                     resource_type: Some("Script".into()),
                     error_text: Some("net::ERR_BLOCKED_BY_CLIENT".into()),
                     timestamp: Some(1240.0),
+                    response_preview: None,
+                    response_preview_truncated: None,
+                    response_body_full_size: None,
                     truncated: false,
                 },
             ],

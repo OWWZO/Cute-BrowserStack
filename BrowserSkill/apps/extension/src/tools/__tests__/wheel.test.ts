@@ -112,13 +112,26 @@ async function fixture(frame: "top" | "same-target" | "oopif" = "top") {
     query: vi.fn(async () => [{ id: 4, windowId: 100, active: true } as chrome.tabs.Tab]),
   };
   const bypassOverlay = vi.fn(async (_tab: number, _enabled: boolean) => {});
+  const agentCursor = vi.fn();
   const run = (params: Partial<WheelParams> = {}) =>
     handleWheel(
       manager,
       { session_id: "aa11", delta_y: 120, ...params },
-      { cdp, tabsApi, signal: abort.signal, bypassOverlay },
+      { cdp, tabsApi, signal: abort.signal, bypassOverlay, agentCursor },
     );
-  return { ctx, cdp, graph, rectangles, calls, hooks, abort, tabsApi, bypassOverlay, run };
+  return {
+    ctx,
+    cdp,
+    graph,
+    rectangles,
+    calls,
+    hooks,
+    abort,
+    tabsApi,
+    bypassOverlay,
+    agentCursor,
+    run,
+  };
 }
 
 afterEach(() => vi.restoreAllMocks());
@@ -248,6 +261,11 @@ describe("handleWheel", () => {
       [4, true],
       [4, false],
     ]);
+    expect(f.agentCursor).toHaveBeenCalledWith(4, "aa11", {
+      action: "wheel",
+      x: 640,
+      y: 360,
+    });
   });
 
   it("supports pure horizontal input", async () => {

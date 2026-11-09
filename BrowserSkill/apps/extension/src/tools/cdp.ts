@@ -37,6 +37,7 @@ export const CDP_ALLOWLIST: ReadonlySet<string> = new Set([
   "DOM.querySelector",
   "DOM.querySelectorAll",
   "DOM.scrollIntoViewIfNeeded",
+  "DOM.setFileInputFiles",
   "DOMSnapshot.captureSnapshot",
   // Native input events
   "Input.dispatchMouseEvent",

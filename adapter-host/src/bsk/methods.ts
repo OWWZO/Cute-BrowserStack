@@ -59,7 +59,10 @@ export const METHODS = {
   toolScreenshotRead: 'tool.screenshot_read',
   toolScreenshotRelease: 'tool.screenshot_release',
   toolConsole: 'tool.console',
+  toolCookies: 'tool.cookies',
   toolDebug: 'tool.debug',
+  toolFrames: 'tool.frames',
+  toolCdp: 'tool.cdp',
   toolNetwork: 'tool.network',
   toolEvaluate: 'tool.evaluate',
   toolDialogStatus: 'tool.dialog_status',
@@ -84,21 +87,11 @@ export const METHODS = {
   cancel: 'cancel',
 } as const;
 
-/**
- * Methods this adapter adds on top of the upstream Rust protocol.
- *
- * They are deliberately kept out of {@link METHODS}: `methods.test.ts` diffs
- * that table against `method.rs` verbatim, and these three have no Rust
- * counterpart. The extension implements them; the Java gateway forwards any
- * unknown `tool.*` frame as-is, so no gateway change is involved either.
- *
- * * `tool.cookies` / `tool.frames` / `tool.cdp` mirror the OpenCLI
- *   extension's `cookies` / `frames` / `cdp` actions.
- */
+/** Browser primitives shared by the extension and local Rust daemon. */
 export const EXTENSION_METHODS = {
-  toolCookies: 'tool.cookies',
-  toolFrames: 'tool.frames',
-  toolCdp: 'tool.cdp',
+  toolCookies: METHODS.toolCookies,
+  toolFrames: METHODS.toolFrames,
+  toolCdp: METHODS.toolCdp,
 } as const;
 
 export type UpstreamMethod = (typeof METHODS)[keyof typeof METHODS];
@@ -116,7 +109,6 @@ export const ALL_METHODS: readonly UpstreamMethod[] = Object.values(METHODS);
 /** Upstream methods plus the extension-only additions this adapter sends. */
 export const ALL_KNOWN_METHODS: readonly Method[] = [
   ...ALL_METHODS,
-  ...Object.values(EXTENSION_METHODS),
 ];
 
 const METHOD_SET: ReadonlySet<string> = new Set<string>(ALL_KNOWN_METHODS);

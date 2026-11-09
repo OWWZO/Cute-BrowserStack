@@ -122,8 +122,14 @@ pub enum Method {
     ToolScreenshotRelease,
     #[serde(rename = "tool.console")]
     ToolConsole,
+    #[serde(rename = "tool.cookies")]
+    ToolCookies,
     #[serde(rename = "tool.debug")]
     ToolDebug,
+    #[serde(rename = "tool.frames")]
+    ToolFrames,
+    #[serde(rename = "tool.cdp")]
+    ToolCdp,
     #[serde(rename = "tool.network")]
     ToolNetwork,
     #[serde(rename = "tool.evaluate")]
@@ -223,6 +229,7 @@ impl Method {
             | Method::ToolUpload
             | Method::ToolDownload
             | Method::ToolEvaluate
+            | Method::ToolCdp
             | Method::ToolDialogAccept
             // May navigate via optional `url` and changes Agent Window
             // chrome; gate behind pending-interrupt like other writes.
@@ -243,6 +250,8 @@ impl Method {
             | Method::ToolScreenshot
             | Method::ToolScreenshotRead
             | Method::ToolConsole
+            | Method::ToolCookies
+            | Method::ToolFrames
             | Method::ToolNetwork
             | Method::ToolWaitForNavigation
             | Method::ToolWaitForElement
@@ -354,6 +363,19 @@ mod tests {
     }
 
     #[test]
+    fn browser_primitive_methods_round_trip() {
+        for (wire, method) in [
+            ("tool.cookies", Method::ToolCookies),
+            ("tool.frames", Method::ToolFrames),
+            ("tool.cdp", Method::ToolCdp),
+        ] {
+            let parsed: Method = serde_json::from_value(json!(wire)).unwrap();
+            assert_eq!(parsed, method);
+            assert_eq!(serde_json::to_value(parsed).unwrap(), json!(wire));
+        }
+    }
+
+    #[test]
     fn network_method_round_trips() {
         let method: Method = serde_json::from_value(json!("tool.network")).unwrap();
         assert_eq!(method, Method::ToolNetwork);
@@ -424,6 +446,8 @@ mod tests {
         assert!(!Method::ToolExtract.is_mutating());
         assert!(!Method::ToolScreenshot.is_mutating());
         assert!(!Method::ToolConsole.is_mutating());
+        assert!(!Method::ToolCookies.is_mutating());
+        assert!(!Method::ToolFrames.is_mutating());
         assert!(!Method::ToolNetwork.is_mutating());
         assert!(!Method::ToolWaitForNavigation.is_mutating());
         assert!(!Method::ToolWaitForElement.is_mutating());
@@ -450,6 +474,7 @@ mod tests {
         assert!(Method::ToolPress.is_mutating());
         assert!(Method::ToolSelect.is_mutating());
         assert!(Method::ToolEvaluate.is_mutating());
+        assert!(Method::ToolCdp.is_mutating());
         assert!(Method::ToolRecordStart.is_mutating());
         assert!(Method::ToolWindowResize.is_mutating());
         assert!(Method::ToolEmulate.is_mutating());

@@ -6,6 +6,10 @@
  * richer OpenCLI result shapes where the bsk protocol is intentionally smaller.
  */
 
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
 import type {
   BrowserCookie,
   BrowserDownloadWaitResult,
@@ -16,14 +20,22 @@ import type {
   WaitOptions,
 } from '../types.js';
 import { buildEvaluateExpression } from '../browser/utils.js';
+import { autoScrollJs, waitForCaptureJs } from '../browser/dom-helpers.js';
+import { getFormStateJs } from '../browser/dom-snapshot.js';
+import { generateInterceptorJs, generateReadInterceptedJs } from '../interceptor.js';
+import { resolveAllowedBskFile } from '../bsk/local-file-policy.js';
 import { saveBase64ToFile } from '../utils.js';
 import {
+  cdp as bskCdp,
   click as bskClick,
   console as bskConsole,
   cookies as bskCookies,
+  downloadBytes as bskDownloadBytes,
+  drag as bskDrag,
   evaluate as bskEvaluate,
   fill as bskFill,
   focus as bskFocus,
+  frames as bskFrames,
   hover as bskHover,
   navigate as bskNavigate,
   network as bskNetwork,
@@ -37,6 +49,7 @@ import {
   tabCreate,
   tabList,
   tabSelect,
+  upload as bskUpload,
   wheel as bskWheel,
   type BskCaller,
 } from '../bsk/commands/index.js';
@@ -46,6 +59,7 @@ import type { IPage } from './ipage.js';
 export interface BskSessionHandle {
   call<T>(method: string, params: unknown, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<T>;
   sessionId: string;
+  transportKind?: 'local' | 'remote';
 }
 
 /**
@@ -218,6 +232,8 @@ function staticNetworkEntry(entry: unknown): boolean {
 
 export class CutePage implements IPage {
   private activeTabId: number | undefined;
+  private networkCaptureSince: number | undefined;
+  private networkCapturePattern = '';
 
   constructor(readonly handle: BskSessionHandle) {}
 
@@ -230,6 +246,10 @@ export class CutePage implements IPage {
   private rememberTab(result: unknown): void {
     const tabId = tabIdFrom(result);
     if (tabId !== undefined) this.activeTabId = tabId;
+  }
+
+  private requireLocalFileTransport(method: string): void {
+    if (this.handle.transportKind !== 'local') notImplemented(method);
   }
 
   private async pollExpression(
@@ -248,6 +268,20 @@ export class CutePage implements IPage {
       await this.sleep(Math.min(0.1, remaining / 1000));
     }
     throw new Error(`Timed out waiting for ${description} after ${timeoutSeconds}s`);
+  }
+
+  private async evaluateExpression<T>(expression: string, frameId?: string): Promise<T> {
+    const result = await bskEvaluate(this.caller(), {
+      sessionId: this.handle.sessionId,
+      expression,
+      ...(frameId === undefined ? {} : { frameId }),
+    });
+    if (!result || result.ok !== true) {
+      const errorText = result?.error?.text ?? 'evaluate failed';
+      throw new Error(errorText);
+    }
+    this.rememberTab(result);
+    return result.value as T;
   }
 
   // ── Core methods required by the pipeline ────────────────────────────────
@@ -274,16 +308,7 @@ export class CutePage implements IPage {
   async evaluate<Args extends unknown[], T>(fn: BrowserEvaluateFunction<Args, T>, ...args: Args): Promise<Awaited<T>>;
   async evaluate(_input: string | BrowserEvaluateFunction<unknown[], unknown>, ..._args: unknown[]): Promise<any> {
     const expression = buildEvaluateExpression(_input as never, _args);
-    const result = await bskEvaluate(this.caller(), {
-      sessionId: this.handle.sessionId,
-      expression,
-    });
-    if (!result || result.ok !== true) {
-      const errorText = result?.error?.text ?? 'evaluate failed';
-      throw new Error(errorText);
-    }
-    this.rememberTab(result);
-    return result.value;
+    return this.evaluateExpression(expression);
   }
 
   async snapshot(opts: SnapshotOptions = {}): Promise<any> {
@@ -489,29 +514,78 @@ export class CutePage implements IPage {
   }
 
   async setChecked(
-    _ref: string,
-    _checked: boolean,
+    ref: string,
+    checked: boolean,
     _opts?: { nth?: number; firstOnMulti?: boolean },
   ): Promise<{ checked: boolean; changed: boolean; matches_n: number; match_level: MatchLevel; kind?: string }> {
-    notImplemented('setChecked');
+    // The extension resolves the ref, reads the live checked state, clicks only
+    // when necessary, and verifies the post-click state.
+    const result = await bskClick(this.caller(), {
+      sessionId: this.handle.sessionId,
+      target: ref,
+      desiredChecked: checked,
+    });
+    this.rememberTab(result);
+    if (result.checked !== checked || result.changed === undefined) {
+      throw new Error(`bsk click did not verify checked=${checked} for ${ref}`);
+    }
+    return {
+      ...synthesizeMatch(ref, result),
+      checked: result.checked,
+      changed: result.changed,
+      ...(result.kind === undefined ? {} : { kind: result.kind }),
+    };
   }
 
   async uploadFiles(
-    _ref: string,
-    _files: string[],
+    ref: string,
+    files: string[],
     _opts?: { nth?: number; firstOnMulti?: boolean },
   ): Promise<{ uploaded: boolean; files: number; file_names: string[]; target: string; matches_n: number; match_level: MatchLevel; multiple?: boolean; accept?: string }> {
-    // Do not call tool.upload: file staging is daemon-local and remote sessions
-    // are explicitly rejected before the extension receives the request.
-    notImplemented('uploadFiles');
+    this.requireLocalFileTransport('uploadFiles');
+    const resolved = await Promise.all(files.map((file) => resolveAllowedBskFile(file)));
+    const contents = await Promise.all(resolved.map(async (file) => ({
+      name: path.basename(file),
+      bytes: await readFile(file),
+    })));
+    const result = await bskUpload(this.caller(), {
+      sessionId: this.handle.sessionId,
+      target: ref,
+      ...(this.activeTabId === undefined ? {} : { tabId: this.activeTabId }),
+      files: contents,
+    });
+    this.rememberTab(result);
+    return {
+      uploaded: true,
+      files: result.file_names.length,
+      file_names: result.file_names,
+      target: result.used_ref ?? result.used_selector ?? ref,
+      matches_n: 1,
+      match_level: 'exact',
+      multiple: files.length > 1,
+    };
   }
 
   async drag(
-    _source: string,
-    _target: string,
+    source: string,
+    target: string,
     _opts?: { from?: { nth?: number; firstOnMulti?: boolean }; to?: { nth?: number; firstOnMulti?: boolean } },
   ): Promise<{ dragged: boolean; source: string; target: string; source_matches_n: number; target_matches_n: number; source_match_level: MatchLevel; target_match_level: MatchLevel }> {
-    notImplemented('drag');
+    const result = await bskDrag(this.caller(), {
+      sessionId: this.handle.sessionId,
+      source,
+      to: target,
+    });
+    this.rememberTab(result);
+    return {
+      dragged: true,
+      source,
+      target,
+      source_matches_n: 1,
+      target_matches_n: 1,
+      source_match_level: 'exact',
+      target_match_level: 'exact',
+    };
   }
 
   async scrollTo(ref: string, _opts?: { nth?: number; firstOnMulti?: boolean }): Promise<any> {
@@ -525,7 +599,7 @@ export class CutePage implements IPage {
   }
 
   async getFormState(): Promise<any> {
-    notImplemented('getFormState');
+    return this.evaluate(getFormStateJs());
   }
 
   async sleep(seconds: number): Promise<void> {
@@ -537,6 +611,31 @@ export class CutePage implements IPage {
   async waitForDownload(_pattern?: string, _timeoutMs?: number): Promise<BrowserDownloadWaitResult> {
     // tool.download is daemon-local file staging and is rejected for remote sessions.
     notImplemented('waitForDownload');
+  }
+
+  async download(ref: string, opts: { timeoutMs?: number } = {}): Promise<BrowserDownloadWaitResult> {
+    this.requireLocalFileTransport('download');
+    const startedAt = Date.now();
+    const { result, bytes } = await bskDownloadBytes(this.caller(), {
+      sessionId: this.handle.sessionId,
+      target: ref,
+      ...(this.activeTabId === undefined ? {} : { tabId: this.activeTabId }),
+      ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
+    });
+    const directory = await mkdtemp(path.join(tmpdir(), 'cute-page-download-'));
+    const name = path.basename(result.suggested_filename.replace(/\\/g, '/')) || 'download';
+    const filename = path.join(directory, name);
+    await writeFile(filename, bytes);
+    this.rememberTab(result);
+    return {
+      downloaded: true,
+      filename,
+      mime: result.mime,
+      totalBytes: result.byte_size,
+      state: 'complete',
+      danger: result.danger,
+      elapsedMs: Date.now() - startedAt,
+    };
   }
 
   async tabs(): Promise<any> {
@@ -627,19 +726,25 @@ export class CutePage implements IPage {
   }
 
   async autoScroll(_options?: { times?: number; delayMs?: number }): Promise<void> {
-    notImplemented('autoScroll');
+    const times = _options?.times ?? 3;
+    const delayMs = _options?.delayMs ?? 2000;
+    await this.evaluate(autoScrollJs(times, delayMs));
   }
 
-  async installInterceptor(_pattern: string): Promise<void> {
-    notImplemented('installInterceptor');
+  async installInterceptor(pattern: string): Promise<void> {
+    await this.evaluate(generateInterceptorJs(JSON.stringify(pattern), {
+      arrayName: '__opencli_xhr',
+      patchGuard: '__opencli_interceptor_patched',
+    }));
   }
 
   async getInterceptedRequests(): Promise<any[]> {
-    notImplemented('getInterceptedRequests');
+    const result = await this.evaluate(generateReadInterceptedJs('__opencli_xhr'));
+    return Array.isArray(result) ? result : [];
   }
 
-  async waitForCapture(_timeout?: number): Promise<void> {
-    notImplemented('waitForCapture');
+  async waitForCapture(timeout: number = 10): Promise<void> {
+    await this.evaluate(waitForCaptureJs(timeout * 1000));
   }
 
   async screenshot(options: ScreenshotOptions = {}): Promise<string> {
@@ -672,25 +777,80 @@ export class CutePage implements IPage {
     notImplemented('annotatedScreenshot');
   }
 
-  async startNetworkCapture(_pattern?: string): Promise<boolean> {
-    notImplemented('startNetworkCapture');
+  async startNetworkCapture(pattern: string = ''): Promise<boolean> {
+    const result = await bskNetwork(this.caller(), { sessionId: this.handle.sessionId });
+    if (!result || !Number.isFinite(result.next_since)) {
+      throw new Error('bsk network returned an invalid capture cursor');
+    }
+    this.networkCaptureSince = result.next_since;
+    this.networkCapturePattern = pattern;
+    return true;
   }
 
   async readNetworkCapture(): Promise<unknown[]> {
-    notImplemented('readNetworkCapture');
+    if (this.networkCaptureSince === undefined) return [];
+    const result = await bskNetwork(this.caller(), {
+      sessionId: this.handle.sessionId,
+      since: this.networkCaptureSince,
+    });
+    if (!result || !Array.isArray(result.entries)) {
+      throw new Error('bsk network returned an invalid capture result');
+    }
+    this.networkCaptureSince = result.next_since;
+    return result.entries
+      .filter((entry) => !this.networkCapturePattern || String(entry.url ?? '').includes(this.networkCapturePattern))
+      .map((entry) => ({
+        url: entry.url ?? '',
+        method: entry.method ?? 'GET',
+        responseStatus: entry.status ?? 0,
+        responseContentType: entry.mime_type ?? '',
+        timestamp: typeof entry.timestamp === 'number' ? entry.timestamp * 1000 : Date.now(),
+        ...(typeof entry.response_preview === 'string'
+          ? { responsePreview: entry.response_preview }
+          : {}),
+        ...(entry.response_preview_truncated === true
+          ? { responseBodyTruncated: true }
+          : {}),
+        ...(typeof entry.response_body_full_size === 'number'
+          ? { responseBodyFullSize: entry.response_body_full_size }
+          : {}),
+      }));
   }
 
   async setFileInput(_files: string[], _selector?: string): Promise<void> {
-    // The remote bsk extension cannot stage daemon-local file paths.
-    notImplemented('setFileInput');
+    this.requireLocalFileTransport('setFileInput');
+    const files = await Promise.all(_files.map((file) => resolveAllowedBskFile(file)));
+    if (files.length === 0) throw new Error('setFileInput requires at least one file');
+
+    await this.cdp('DOM.enable');
+    const document = await this.cdp('DOM.getDocument', { depth: 0 }) as {
+      root?: { nodeId?: number };
+    } | null;
+    const rootNodeId = document?.root?.nodeId;
+    if (typeof rootNodeId !== 'number') {
+      throw new Error('DOM.getDocument returned no root node');
+    }
+    const query = await this.cdp('DOM.querySelector', {
+      nodeId: rootNodeId,
+      selector: _selector ?? 'input[type="file"]',
+    }) as { nodeId?: number } | null;
+    const nodeId = query?.nodeId;
+    if (typeof nodeId !== 'number' || nodeId === 0) {
+      throw new Error(`No file input matched ${_selector ?? 'input[type="file"]'}`);
+    }
+    await this.cdp('DOM.setFileInputFiles', { files, nodeId });
   }
 
   async insertText(_text: string): Promise<void> {
-    notImplemented('insertText');
+    await this.nativeType(_text);
   }
 
   async closeWindow(): Promise<void> {
-    notImplemented('closeWindow');
+    try {
+      await this.closeTab();
+    } finally {
+      this.activeTabId = undefined;
+    }
   }
 
   async getCurrentUrl(): Promise<string | null> {
@@ -699,38 +859,81 @@ export class CutePage implements IPage {
   }
 
   getActivePage(): string | undefined {
-    notImplemented('getActivePage');
+    return this.activeTabId === undefined ? undefined : String(this.activeTabId);
   }
 
-  setActivePage(_page?: string): void {
-    notImplemented('setActivePage');
+  setActivePage(page?: string): void {
+    this.activeTabId = page === undefined ? undefined : tabIdForTarget(page);
   }
 
-  async cdp(_method: string, _params?: Record<string, unknown>): Promise<unknown> {
-    notImplemented('cdp');
+  async cdp(method: string, params?: Record<string, unknown>): Promise<unknown> {
+    const result = await bskCdp(this.caller(), {
+      sessionId: this.handle.sessionId,
+      method,
+      ...(params === undefined ? {} : { params }),
+    });
+    this.rememberTab(result);
+    return result.result ?? null;
   }
 
-  async handleJavaScriptDialog(_accept: boolean, _promptText?: string): Promise<void> {
-    notImplemented('handleJavaScriptDialog');
+  async handleJavaScriptDialog(accept: boolean, promptText?: string): Promise<void> {
+    await this.cdp('Page.handleJavaScriptDialog', {
+      accept,
+      ...(promptText === undefined ? {} : { promptText }),
+    });
   }
 
   async frames(): Promise<Array<{ index: number; frameId: string; url: string; name: string }>> {
-    notImplemented('frames');
+    const result = await bskFrames(this.caller(), { sessionId: this.handle.sessionId });
+    this.rememberTab(result);
+    if (!result || !Array.isArray(result.frames)) {
+      throw new Error('bsk frames returned an invalid result');
+    }
+    return result.frames.map((frame, index) => ({
+      index,
+      frameId: frame.frame_id,
+      url: frame.url ?? '',
+      name: '',
+    }));
   }
 
-  async evaluateInFrame(_js: string, _frameIndex: number): Promise<unknown> {
-    notImplemented('evaluateInFrame');
+  async evaluateInFrame(js: string, frameIndex: number): Promise<unknown> {
+    const frame = (await this.frames()).find((candidate) => candidate.index === frameIndex);
+    if (!frame) throw new Error(`bsk frame index ${frameIndex} was not found`);
+    return this.evaluateExpression(js, frame.frameId);
   }
 
-  async nativeClick(_x: number, _y: number): Promise<void> {
-    notImplemented('nativeClick');
+  async nativeClick(x: number, y: number): Promise<void> {
+    await this.cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+    await this.cdp('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x,
+      y,
+      button: 'left',
+      clickCount: 1,
+    });
+    await this.cdp('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x,
+      y,
+      button: 'left',
+      clickCount: 1,
+    });
   }
 
-  async nativeType(_text: string): Promise<void> {
-    notImplemented('nativeType');
+  async nativeType(text: string): Promise<void> {
+    await this.cdp('Input.insertText', { text });
   }
 
-  async nativeKeyPress(_key: string, _modifiers?: string[]): Promise<void> {
-    notImplemented('nativeKeyPress');
+  async nativeKeyPress(key: string, modifiers: string[] = []): Promise<void> {
+    let flags = 0;
+    for (const modifier of modifiers) {
+      if (modifier === 'Alt') flags |= 1;
+      if (modifier === 'Ctrl' || modifier === 'Control') flags |= 2;
+      if (modifier === 'Meta') flags |= 4;
+      if (modifier === 'Shift') flags |= 8;
+    }
+    await this.cdp('Input.dispatchKeyEvent', { type: 'keyDown', key, modifiers: flags });
+    await this.cdp('Input.dispatchKeyEvent', { type: 'keyUp', key, modifiers: flags });
   }
 }

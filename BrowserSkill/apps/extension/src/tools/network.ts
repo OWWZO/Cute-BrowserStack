@@ -19,6 +19,7 @@ export interface NetworkCdpRunner {
     limit: number,
     maxTextChars: number,
   ): NetworkResult;
+  settleNetworkBodies?(tabId: number): Promise<void>;
 }
 
 export interface NetworkDeps {
@@ -52,6 +53,8 @@ export async function handleNetwork(
     if (signal?.aborted) return { code: "cancelled", message: "network aborted" };
     deps.cdp.trackSessionTab?.(ctxOrErr.sessionId, target.tabId);
     await deps.cdp.ensureNetworkCapture(target.tabId);
+    if (signal?.aborted) return { code: "cancelled", message: "network aborted" };
+    await deps.cdp.settleNetworkBodies?.(target.tabId);
     if (signal?.aborted) return { code: "cancelled", message: "network aborted" };
     return deps.cdp.networkEntriesSince(
       target.tabId,

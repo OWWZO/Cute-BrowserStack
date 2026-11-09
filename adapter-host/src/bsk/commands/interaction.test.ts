@@ -56,6 +56,15 @@ describe('click', () => {
     });
   });
 
+  it('forwards desired checked state for checkable controls', async () => {
+    const client = new RecordingCaller().reply(METHODS.toolClick, {});
+    await click(client, { sessionId: 's1', target: '@e3', desiredChecked: false });
+    expect(client.last(METHODS.toolClick).params).toMatchObject({
+      ref: '@e3',
+      desired_checked: false,
+    });
+  });
+
   it('enforces capture/coordinate/selector exclusivity locally', async () => {
     const client = new RecordingCaller();
     await expect(

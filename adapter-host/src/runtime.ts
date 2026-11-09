@@ -4,6 +4,7 @@ import { TimeoutError } from './errors.js';
 import { isElectronApp } from './electron-apps.js';
 import { DEFAULT_BROWSER_COMMAND_TIMEOUT, DEFAULT_BROWSER_CONNECT_TIMEOUT } from './browser/config.js';
 import { BskBrowserFactory } from './page/bsk-browser-factory.js';
+import type { BrowserBackend } from './page/index.js';
 
 export { DEFAULT_BROWSER_COMMAND_TIMEOUT, DEFAULT_BROWSER_CONNECT_TIMEOUT };
 
@@ -12,7 +13,17 @@ export { DEFAULT_BROWSER_COMMAND_TIMEOUT, DEFAULT_BROWSER_CONNECT_TIMEOUT };
  * A manual CDP endpoint takes precedence, registered Electron apps use CDPBridge,
  * and all other sites use BrowserBridge.
  */
-export function getBrowserFactory(site?: string): new () => IBrowserFactory {
+export function getBrowserFactory(
+  site?: string,
+  backend?: BrowserBackend,
+): new () => IBrowserFactory {
+  // An explicit command entry wins over the legacy global environment switch.
+  if (backend === 'bsk') return BskBrowserFactory;
+  if (backend === 'opencli') {
+    if (process.env.OPENCLI_CDP_ENDPOINT) return CDPBridge;
+    if (site && isElectronApp(site)) return CDPBridge;
+    return BrowserBridge;
+  }
   if (process.env.BROWSER_BACKEND === 'bsk') return BskBrowserFactory;
   if (process.env.OPENCLI_CDP_ENDPOINT) return CDPBridge;
   if (site && isElectronApp(site)) return CDPBridge;

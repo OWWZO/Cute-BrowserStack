@@ -457,3 +457,34 @@ it('rendered downloads trust file magic over stale Browser Bridge MIME metadata'
   expect(await fs.readFile(result.filePath)).toEqual(gif);
   await expect(fs.stat(sourcePath)).rejects.toMatchObject({ code: 'ENOENT' });
 });
+
+it('rendered downloads use the BSK click-and-capture primitive when available', async () => {
+  const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opencli-midjourney-bsk-download-'));
+  tempDirs.push(outputDir);
+  const sourcePath = path.join(outputDir, 'browser-download.gif');
+  const gif = Buffer.concat([Buffer.from('GIF89a', 'ascii'), Buffer.alloc(64, 2)]);
+  await fs.writeFile(sourcePath, gif);
+  const clicks = [];
+  const page = {
+    async goto() {},
+    async wait() {},
+    async click(selector) { clicks.push(selector); },
+    async evaluate() { return true; },
+    async download(selector, opts) {
+      expect(selector).toBe('[data-opencli-video-download="1"]');
+      expect(opts).toEqual({ timeoutMs: 60_000 });
+      return {
+        downloaded: true,
+        state: 'complete',
+        filename: sourcePath,
+        totalBytes: gif.length,
+      };
+    },
+  };
+
+  const result = await downloadRenderedVideo(page, JOB, 0, 'gif', outputDir, true);
+
+  expect(clicks).toEqual(['button[title="Options"]']);
+  expect(result.mime).toBe('image/gif');
+  expect(await fs.readFile(result.filePath)).toEqual(gif);
+});

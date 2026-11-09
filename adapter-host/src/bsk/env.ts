@@ -17,6 +17,9 @@ export const BSK_TRANSPORT_ENV = 'OPENCLI_BSK_TRANSPORT';
 /** Local daemon home directory (`~/.bsk` by default). */
 export const BSK_HOME_ENV = 'BSK_HOME';
 
+/** Explicit local daemon named pipe or Unix socket path. */
+export const BSK_DAEMON_SOCKET_ENV = 'BSK_DAEMON_SOCKET';
+
 /** Output format selector: `auto`, `text`, or `json`. */
 export const BSK_OUTPUT_FORMAT_ENV = 'BSK_OUTPUT_FORMAT';
 

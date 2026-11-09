@@ -364,6 +364,9 @@ async fn click_round_trips_ref_and_modifiers() {
                 x: 12.5,
                 y: 34.0,
                 dialogs: vec![],
+                checked: None,
+                changed: None,
+                kind: None,
             })
             .unwrap(),
         )
@@ -385,6 +388,7 @@ async fn click_round_trips_ref_and_modifiers() {
             click_count: Some(1),
             modifiers: Some(vec![KeyModifier::Ctrl, KeyModifier::Shift]),
             timeout_ms: Some(5_000),
+            desired_checked: None,
         },
     )
     .await
@@ -756,6 +760,7 @@ async fn m7_tools_propagate_extension_errors() {
             click_count: None,
             modifiers: None,
             timeout_ms: Some(5_000),
+            desired_checked: None,
         },
     )
     .await

@@ -76,6 +76,7 @@ export async function click(client: BskCaller, args: ClickArgs): Promise<ClickRe
     button: args.button ?? 'left',
     click_count: args.clickCount ?? 1,
     ...(modifiers === undefined ? {} : { modifiers }),
+    ...(args.desiredChecked === undefined ? {} : { desired_checked: args.desiredChecked }),
     timeout_ms: timeoutOf(args.timeoutMs),
   };
   return client.call<ClickResult>(METHODS.toolClick, params, { timeoutMs: timeoutOf(args.timeoutMs) });

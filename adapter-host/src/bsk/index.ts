@@ -16,3 +16,4 @@ export * from './local/discovery.js';
 export * from './local/local-ipc-client.js';
 export * from './methods.js';
 export * from './protocol.js';
+export * from './transport.js';

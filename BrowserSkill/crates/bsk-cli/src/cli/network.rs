@@ -123,6 +123,9 @@ mod tests {
             resource_type: Some("Fetch".into()),
             error_text: Some("net::ERR_FAILED".into()),
             timestamp: None,
+            response_preview: None,
+            response_preview_truncated: None,
+            response_body_full_size: None,
             truncated: false,
         };
 

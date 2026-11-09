@@ -51,6 +51,7 @@ import {
 } from './bsk/env.js';
 import { discoverLocalDaemon, resolveBskHome } from './bsk/local/discovery.js';
 import { LocalIpcClient } from './bsk/local/local-ipc-client.js';
+import { runBskAdapterCli } from './bsk-adapter-cli.js';
 import type {
   ActionExpectation,
   MouseButton,
@@ -3071,9 +3072,18 @@ export async function runBskCli(
   options: BskCliBuildOptions = {},
 ): Promise<number> {
   const { cli, runtime } = createBskCli(options);
-  const args = hoistRootOptions(argv.slice(2)) as string[];
+  const rawArgs = argv.slice(2);
+  const args = hoistRootOptions(rawArgs) as string[];
   const stdout = options.stdout ?? DEFAULT_STDOUT;
   try {
+    const first = firstPositionalArg(args);
+    const nativeCommands = new Set(cli.commands.map((command) => command.name()));
+    if (first === 'adapter' || (first !== undefined && !nativeCommands.has(first))) {
+      const adapterExitCode = await runBskAdapterCli(rawArgs, {
+        stderr: options.stderr ?? process.stderr,
+      });
+      if (adapterExitCode !== null) return adapterExitCode;
+    }
     await cli.parseAsync(args, { from: 'user' });
     return runtime.exitCode();
   } catch (error) {
@@ -3089,6 +3099,20 @@ export async function runBskCli(
     // Always release the relay socket, including after SIGINT cancellation.
     await runtime.close();
   }
+}
+
+function firstPositionalArg(args: readonly string[]): string | undefined {
+  for (let index = 0; index < args.length; index += 1) {
+    const token = args[index];
+    if (token === '--') return args[index + 1];
+    if (token.startsWith('-')) {
+      const arity = ROOT_OPTION_ARITY[token];
+      if (arity === 1) index += 1;
+      continue;
+    }
+    return token;
+  }
+  return undefined;
 }
 
 function isMainModule(): boolean {

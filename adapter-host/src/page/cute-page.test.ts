@@ -5,8 +5,13 @@
  * wire method + params CutePage produces, without a daemon or extension.
  */
 
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 import { NotImplementedError, CutePage, type BskSessionHandle } from './cute-page.js';
+import { BSK_FILE_ROOTS_ENV } from '../bsk/local-file-policy.js';
 
 interface RecordedCall {
   method: string;
@@ -14,13 +19,17 @@ interface RecordedCall {
 }
 
 /** Recording `BskSessionHandle`: replies come from a per-method fixture map. */
-function makeHandle(replies: Record<string, unknown> = {}): {
+function makeHandle(
+  replies: Record<string, unknown> = {},
+  transportKind?: 'local' | 'remote',
+): {
   handle: BskSessionHandle;
   calls: RecordedCall[];
 } {
   const calls: RecordedCall[] = [];
   const handle: BskSessionHandle = {
     sessionId: 'test-session',
+    ...(transportKind === undefined ? {} : { transportKind }),
     call: async <T>(method: string, params: unknown): Promise<T> => {
       calls.push({ method, params });
       if (Object.prototype.hasOwnProperty.call(replies, method)) return replies[method] as T;
@@ -371,12 +380,344 @@ describe('CutePage tab and diagnostic methods', () => {
   });
 });
 
+describe('CutePage page-level capabilities', () => {
+  it('autoScroll runs the shared lazy-load scroll helper through evaluate', async () => {
+    const { handle, calls } = makeHandle({
+      'tool.evaluate': { ok: true, tab_id: 1, value: undefined },
+    });
+    await new CutePage(handle).autoScroll({ times: 2, delayMs: 50 });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].method).toBe('tool.evaluate');
+    const expression = String(paramsOf(calls).expression);
+    expect(expression).toContain('document.body.scrollHeight');
+    expect(expression).toContain('MutationObserver');
+  });
+
+  it('getFormState reads the shared form-state expression', async () => {
+    const { handle, calls } = makeHandle({
+      'tool.evaluate': { ok: true, tab_id: 1, value: { forms: [], orphanFields: [] } },
+    });
+    const state = await new CutePage(handle).getFormState();
+
+    expect(calls[0].method).toBe('tool.evaluate');
+    expect(String(paramsOf(calls).expression)).toContain('document.forms');
+    expect(state).toEqual({ forms: [], orphanFields: [] });
+  });
+
+  it('install, read and wait use the same interceptor buffer', async () => {
+    const { handle, calls } = makeHandle({
+      'tool.evaluate': { ok: true, tab_id: 1, value: [] },
+    });
+    const page = new CutePage(handle);
+
+    await page.installInterceptor('/api/search');
+    await page.getInterceptedRequests();
+    await page.waitForCapture(1);
+
+    expect(calls.map((call) => call.method)).toEqual([
+      'tool.evaluate',
+      'tool.evaluate',
+      'tool.evaluate',
+    ]);
+    expect(String((calls[0].params as Record<string, unknown>).expression)).toContain('__opencli_interceptor_patched');
+    expect(String((calls[1].params as Record<string, unknown>).expression)).toContain('__opencli_xhr');
+    expect(String((calls[2].params as Record<string, unknown>).expression)).toContain('No network capture');
+  });
+
+  it('setChecked asks bsk to reach and verify the requested checked state', async () => {
+    const { handle, calls } = makeHandle({
+      'tool.click': {
+        tab_id: 1,
+        used_ref: '@e4',
+        x: 10,
+        y: 20,
+        checked: true,
+        changed: true,
+        kind: 'checkbox',
+      },
+    });
+    const result = await new CutePage(handle).setChecked('@e4', true);
+
+    expect(calls[0].method).toBe('tool.click');
+    expect(calls[0].params).toMatchObject({ desired_checked: true });
+    expect(result).toMatchObject({
+      checked: true,
+      changed: true,
+      kind: 'checkbox',
+      matches_n: 1,
+      match_level: 'exact',
+    });
+  });
+
+  it('drag maps source and target refs to tool.drag', async () => {
+    const { handle, calls } = makeHandle({
+      'tool.drag': { tab_id: 1, source: { x: 1, y: 2 }, target: { x: 3, y: 4 } },
+    });
+    const result = await new CutePage(handle).drag('@e1', '@e2');
+
+    expect(calls[0].method).toBe('tool.drag');
+    expect(calls[0].params).toMatchObject({
+      session_id: 'test-session',
+      source: { ref: '@e1' },
+      target: { ref: '@e2' },
+    });
+    expect(result).toMatchObject({ dragged: true, source_matches_n: 1, target_matches_n: 1 });
+  });
+
+  it('frames maps the bsk frame graph to IPage indices', async () => {
+    const { handle, calls } = makeHandle({
+      'tool.frames': {
+        tab_id: 1,
+        root_frame_id: 'root',
+        frames: [
+          { frame_id: 'root', url: 'https://example.com', out_of_process: false },
+          { frame_id: 'child', parent_frame_id: 'root', url: 'https://frame.test', out_of_process: true },
+        ],
+        unavailable_frames: [],
+      },
+    });
+    const frames = await new CutePage(handle).frames();
+
+    expect(calls[0].method).toBe('tool.frames');
+    expect(frames).toEqual([
+      { index: 0, frameId: 'root', url: 'https://example.com', name: '' },
+      { index: 1, frameId: 'child', url: 'https://frame.test', name: '' },
+    ]);
+  });
+
+  it('evaluateInFrame resolves the index and sends frame_id', async () => {
+    const calls: RecordedCall[] = [];
+    const handle: BskSessionHandle = {
+      sessionId: 'test-session',
+      call: async <T>(method: string, params: unknown): Promise<T> => {
+        calls.push({ method, params });
+        if (method === 'tool.frames') {
+          return {
+            tab_id: 1,
+            root_frame_id: 'root',
+            frames: [
+              { frame_id: 'root', out_of_process: false },
+              { frame_id: 'child', out_of_process: true },
+            ],
+            unavailable_frames: [],
+          } as T;
+        }
+        if (method === 'tool.evaluate') return { ok: true, tab_id: 1, value: 'frame text' } as T;
+        throw new Error(`unexpected bsk call: ${method}`);
+      },
+    };
+
+    const value = await new CutePage(handle).evaluateInFrame('document.body.innerText', 1);
+
+    expect(calls.map((call) => call.method)).toEqual(['tool.frames', 'tool.evaluate']);
+    expect(calls[1].params).toMatchObject({ frame_id: 'child' });
+    expect(value).toBe('frame text');
+  });
+
+  it('cdp unwraps the raw CDP result and native input composes allowlisted commands', async () => {
+    const { handle, calls } = makeHandle({
+      'tool.cdp': { tab_id: 1, method: 'Input.insertText', result: { ok: true } },
+    });
+    const page = new CutePage(handle);
+
+    const result = await page.cdp('Input.insertText', { text: 'hello' });
+    await page.nativeType('world');
+    await page.insertText('!');
+    await page.nativeClick(10, 20);
+    await page.nativeKeyPress('a', ['Ctrl', 'Shift']);
+    await page.handleJavaScriptDialog(true, 'answer');
+
+    expect(result).toEqual({ ok: true });
+    expect(calls.map((call) => call.method)).toEqual(Array(9).fill('tool.cdp'));
+    expect(calls[0].params).toMatchObject({ method: 'Input.insertText', params: { text: 'hello' } });
+    expect(calls[6].params).toMatchObject({
+      method: 'Input.dispatchKeyEvent',
+      params: { type: 'keyDown', key: 'a', modifiers: 10 },
+    });
+    expect(calls[8].params).toMatchObject({
+      method: 'Page.handleJavaScriptDialog',
+      params: { accept: true, promptText: 'answer' },
+    });
+  });
+
+  it('network capture uses tool.network cursors and applies the URL filter', async () => {
+    const calls: RecordedCall[] = [];
+    let networkCall = 0;
+    const handle: BskSessionHandle = {
+      sessionId: 'test-session',
+      call: async <T>(method: string, params: unknown): Promise<T> => {
+        calls.push({ method, params });
+        if (method !== 'tool.network') throw new Error(`unexpected bsk call: ${method}`);
+        networkCall += 1;
+        if (networkCall === 1) {
+          return { tab_id: 1, entries: [], next_since: 4, truncated: false } as T;
+        }
+        return {
+          tab_id: 1,
+          next_since: 6,
+          truncated: false,
+          entries: [
+            { sequence: 5, kind: 'response', url: 'https://example.com/api/jobs', method: 'POST', status: 200, mime_type: 'application/json', timestamp: 1.5, response_preview: '{"items":[]}', response_body_full_size: 12, truncated: false },
+            { sequence: 6, kind: 'response', url: 'https://example.com/other', method: 'GET', status: 200, truncated: false },
+          ],
+        } as T;
+      },
+    };
+    const page = new CutePage(handle);
+
+    await expect(page.startNetworkCapture('/api/')).resolves.toBe(true);
+    const entries = await page.readNetworkCapture();
+
+    expect(calls[0].params).toEqual({ session_id: 'test-session' });
+    expect(calls[1].params).toMatchObject({ session_id: 'test-session', since: 4 });
+    expect(entries).toEqual([{
+      url: 'https://example.com/api/jobs',
+      method: 'POST',
+      responseStatus: 200,
+      responseContentType: 'application/json',
+      timestamp: 1500,
+      responsePreview: '{"items":[]}',
+      responseBodyFullSize: 12,
+    }]);
+  });
+
+  it('tracks the active tab and closeWindow closes it', async () => {
+    const { handle, calls } = makeHandle({
+      'tool.tab_create': { tab_id: 7, window_id: 1, url: 'https://example.com' },
+      'tool.tab_close': { tab_id: 7 },
+    });
+    const page = new CutePage(handle);
+
+    await page.newTab('https://example.com');
+    expect(page.getActivePage()).toBe('7');
+    page.setActivePage('8');
+    expect(page.getActivePage()).toBe('8');
+    await page.closeWindow();
+
+    expect(calls.map((call) => call.method)).toEqual(['tool.tab_create', 'tool.tab_close']);
+    expect(calls[1].params).toMatchObject({ tab_id: 8 });
+    expect(page.getActivePage()).toBeUndefined();
+  });
+
+  it('uploads allowed local files through daemon transfers', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'cute-page-upload-'));
+    const previousRoots = process.env[BSK_FILE_ROOTS_ENV];
+    process.env[BSK_FILE_ROOTS_ENV] = directory;
+    try {
+      const file = join(directory, 'note.txt');
+      await writeFile(file, 'hello');
+      const { handle, calls } = makeHandle({
+        'transfer.begin': { transfer_id: 'transfer-1', chunk_size: 1024 },
+        'transfer.chunk': { next_offset: 5, eof: true },
+        'transfer.finish': { transfer_id: 'transfer-1', byte_size: 5 },
+        'tool.upload': { tab_id: 1, used_ref: '@e1', file_names: ['note.txt'] },
+      }, 'local');
+
+      const result = await new CutePage(handle).uploadFiles('@e1', [file]);
+
+      expect(calls.map((call) => call.method)).toEqual([
+        'transfer.begin',
+        'transfer.chunk',
+        'transfer.finish',
+        'tool.upload',
+      ]);
+      expect(calls[3].params).toMatchObject({
+        session_id: 'test-session',
+        ref: '@e1',
+        files: [{ transfer_id: 'transfer-1', name: 'note.txt' }],
+      });
+      expect(result).toMatchObject({
+        uploaded: true,
+        files: 1,
+        file_names: ['note.txt'],
+        target: '@e1',
+      });
+    } finally {
+      if (previousRoots === undefined) delete process.env[BSK_FILE_ROOTS_ENV];
+      else process.env[BSK_FILE_ROOTS_ENV] = previousRoots;
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('sets a file input through local CDP with an allowed absolute path', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'cute-page-file-input-'));
+    const previousRoots = process.env[BSK_FILE_ROOTS_ENV];
+    process.env[BSK_FILE_ROOTS_ENV] = directory;
+    try {
+      const file = join(directory, 'avatar.png');
+      await writeFile(file, 'png');
+      const calls: RecordedCall[] = [];
+      const handle: BskSessionHandle = {
+        sessionId: 'test-session',
+        transportKind: 'local',
+        call: async <T>(wire: string, params: unknown): Promise<T> => {
+          calls.push({ method: wire, params });
+          const cdpMethod = (params as Record<string, unknown>).method;
+          if (cdpMethod === 'DOM.getDocument') return { result: { root: { nodeId: 1 } } } as T;
+          if (cdpMethod === 'DOM.querySelector') return { result: { nodeId: 2 } } as T;
+          return { result: null } as T;
+        },
+      };
+
+      await new CutePage(handle).setFileInput([file], '#avatar');
+
+      const setFiles = calls.find((call) =>
+        (call.params as Record<string, unknown>).method === 'DOM.setFileInputFiles');
+      expect(setFiles?.params).toMatchObject({
+        method: 'DOM.setFileInputFiles',
+        params: { files: [file], nodeId: 2 },
+      });
+    } finally {
+      if (previousRoots === undefined) delete process.env[BSK_FILE_ROOTS_ENV];
+      else process.env[BSK_FILE_ROOTS_ENV] = previousRoots;
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('downloads a clicked target through local daemon transfers', async () => {
+    const { handle, calls } = makeHandle({
+      'tool.download': {
+        tab_id: 1,
+        used_selector: '#export',
+        suggested_filename: 'result.mp4',
+        byte_size: 4,
+        mime: 'video/mp4',
+        transfer_id: 'download-1',
+      },
+      'transfer.read': {
+        next_offset: 4,
+        eof: true,
+        data_base64: Buffer.from('mp4!').toString('base64'),
+      },
+      'transfer.release': { released: true },
+    }, 'local');
+
+    const result = await new CutePage(handle).download('#export', { timeoutMs: 5_000 });
+
+    expect(calls.map((call) => call.method)).toEqual([
+      'tool.download',
+      'transfer.read',
+      'transfer.release',
+    ]);
+    expect(calls[0].params).toMatchObject({
+      session_id: 'test-session',
+      selector: '#export',
+      timeout_ms: 5_000,
+    });
+    expect(result).toMatchObject({
+      downloaded: true,
+      mime: 'video/mp4',
+      totalBytes: 4,
+      state: 'complete',
+    });
+    await expect(readFile(result.filename!, 'utf8')).resolves.toBe('mp4!');
+    await rm(dirname(result.filename!), { recursive: true, force: true });
+  });
+});
+
 const NOT_IMPLEMENTED = [
-  'uploadFiles', 'setFileInput', 'waitForDownload', 'setChecked',
-  'drag', 'getFormState', 'autoScroll', 'installInterceptor', 'getInterceptedRequests',
-  'waitForCapture', 'annotatedScreenshot', 'startNetworkCapture', 'readNetworkCapture',
-  'insertText', 'closeWindow', 'cdp', 'handleJavaScriptDialog', 'frames',
-  'evaluateInFrame', 'nativeClick', 'nativeType', 'nativeKeyPress',
+  'waitForDownload', 'annotatedScreenshot',
 ] as const;
 
 describe('CutePage unimplemented surface', () => {
@@ -388,15 +729,6 @@ describe('CutePage unimplemented surface', () => {
     await expect(page[method]()).rejects.toThrow(new RegExp(`IPage\\.${method}`));
     // A stub must never issue a doomed RPC.
     expect(calls).toEqual([]);
-  });
-
-  it.each([
-    ['getActivePage'],
-    ['setActivePage'],
-  ] as const)('%s throws NotImplementedError synchronously', (method) => {
-    const { handle } = makeHandle();
-    const page = new CutePage(handle) as unknown as Record<string, () => unknown>;
-    expect(() => page[method]()).toThrow(new RegExp(`IPage\\.${method}`));
   });
 
   it('never resolves an unimplemented method to an empty value', async () => {

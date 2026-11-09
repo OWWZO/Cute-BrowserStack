@@ -820,7 +820,7 @@ export function createProgram(BUILTIN_CLIS: string, USER_CLIS: string): Command 
 
       if (fmt !== 'table') {
         const rows = isStructured
-          ? commands.map(serializeCommand)
+          ? commands.map(command => serializeCommand(command))
           : commands.map(c => ({
               command: fullName(c),
               site: c.site,
@@ -3654,7 +3654,7 @@ cli({
 
   const siteGroups = new Map<string, Command>();
   siteGroups.set('antigravity', antigravityCmd);
-  const siteNames = registerAllCommands(program, siteGroups);
+  const siteNames = registerAllCommands(program, siteGroups, 'opencli');
   applyRootSubcommandSummaries(program);
 
   // ── Help-text grouping: External CLIs / App adapters / Site adapters ──

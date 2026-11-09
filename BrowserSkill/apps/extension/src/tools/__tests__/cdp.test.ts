@@ -76,6 +76,10 @@ describe("handleCdp", () => {
     expect(CDP_ALLOWLIST.has("Runtime.evaluate")).toBe(false);
   });
 
+  it("allows local file-input attachment through the DOM domain", () => {
+    expect(CDP_ALLOWLIST.has("DOM.setFileInputFiles")).toBe(true);
+  });
+
   it("rejects a missing method", async () => {
     const sm = await makeManager();
     const { cdp, calls } = fakeCdp();

@@ -456,16 +456,16 @@ export function formatCommandListTerm(cmd: CliCommand): string {
   return `${cmd.name}${positionalText ? ` ${positionalText}` : ''}${optionText}`;
 }
 
-function formatUsage(cmd: CliCommand): string {
+function formatUsage(cmd: CliCommand, binary = 'opencli'): string {
   const positionalText = formatPositionals(positionals(cmd));
-  return `opencli ${cmd.site} ${cmd.name}${positionalText ? ` ${positionalText}` : ''} [options]`;
+  return `${binary} ${cmd.site} ${cmd.name}${positionalText ? ` ${positionalText}` : ''} [options]`;
 }
 
-function compactCommand(cmd: CliCommand): Record<string, unknown> {
+function compactCommand(cmd: CliCommand, binary = 'opencli'): Record<string, unknown> {
   return {
     name: cmd.name,
-    command: `opencli ${cmd.site} ${cmd.name}`,
-    usage: formatUsage(cmd),
+    command: `${binary} ${cmd.site} ${cmd.name}`,
+    usage: formatUsage(cmd, binary),
     access: cmd.access,
     description: cmd.description,
     browser: !!cmd.browser,
@@ -474,7 +474,7 @@ function compactCommand(cmd: CliCommand): Record<string, unknown> {
     positionals: positionals(cmd).map(compactArg),
     command_options: commandOptions(cmd).map(compactArg),
     ...(cmd.browser ? { browser_common_options: BROWSER_COMMON_OPTIONS.map(compactCommonOption) } : {}),
-    example: formatCommandExample(cmd),
+    example: formatCommandExample(cmd, binary),
     ...(cmd.siteSession ? { siteSession: cmd.siteSession } : {}),
     ...(cmd.defaultFormat ? { defaultFormat: cmd.defaultFormat } : {}),
     ...(cmd.columns?.length ? { columns: cmd.columns } : {}),
@@ -516,26 +516,30 @@ export function rootHelpData(program: Command, groups: RootAdapterGroups): Recor
   };
 }
 
-export function siteHelpData(site: string, commands: readonly CliCommand[]): Record<string, unknown> {
+export function siteHelpData(
+  site: string,
+  commands: readonly CliCommand[],
+  binary = 'opencli',
+): Record<string, unknown> {
   const unique = [...new Map(commands.map(cmd => [fullName(cmd), cmd])).values()]
     .sort((a, b) => a.name.localeCompare(b.name));
   return {
     site,
     command_count: unique.length,
-    commands: unique.map(cmd => compactCommand(cmd)),
+    commands: unique.map(cmd => compactCommand(cmd, binary)),
     common_options: COMMON_OPTIONS.map(compactCommonOption),
     ...(unique.some(cmd => cmd.browser) ? { browser_common_options: BROWSER_COMMON_OPTIONS.map(compactCommonOption) } : {}),
     next: [
-      `opencli ${site} <command> --help -f yaml`,
-      `opencli ${site} <command> -f yaml`,
+      `${binary} ${site} <command> --help -f yaml`,
+      `${binary} ${site} <command> -f yaml`,
     ],
   };
 }
 
-export function commandHelpData(cmd: CliCommand): Record<string, unknown> {
+export function commandHelpData(cmd: CliCommand, binary = 'opencli'): Record<string, unknown> {
   return {
     site: cmd.site,
-    ...compactCommand(cmd),
+    ...compactCommand(cmd, binary),
     common_options: COMMON_OPTIONS.map(compactCommonOption),
     ...(cmd.browser ? { browser_common_options: BROWSER_COMMON_OPTIONS.map(compactCommonOption) } : {}),
     output_formats: ['table', 'plain', 'yaml', 'json', 'md', 'csv'],
@@ -575,11 +579,15 @@ export function formatBrowserCommonOptionsHelpText(): string {
   return ['Browser common options:', ...formatRows(rows)].join('\n');
 }
 
-export function formatSiteHelpText(site: string, commands: readonly CliCommand[]): string {
+export function formatSiteHelpText(
+  site: string,
+  commands: readonly CliCommand[],
+  binary = 'opencli',
+): string {
   const unique = [...new Map(commands.map(cmd => [fullName(cmd), cmd])).values()]
     .sort((a, b) => a.name.localeCompare(b.name));
   const lines: string[] = [
-    `Usage: opencli ${site} <command> [args] [options]`,
+    `Usage: ${binary} ${site} <command> [args] [options]`,
     '',
     wrapCommaList(unique.map(cmd => cmd.name), { indent: '' }),
     '',
@@ -589,15 +597,15 @@ export function formatSiteHelpText(site: string, commands: readonly CliCommand[]
     formatCommonOptionsHelpText(),
     ...(unique.some(cmd => cmd.browser) ? ['', formatBrowserCommonOptionsHelpText()] : []),
     '',
-    `Agent tip: use 'opencli ${site} --help -f yaml' to get all command args/options in one structured response.`,
+    `Agent tip: use '${binary} ${site} --help -f yaml' to get all command args/options in one structured response.`,
     '',
   ];
   return lines.join('\n');
 }
 
-export function formatCommandHelpText(cmd: CliCommand): string {
+export function formatCommandHelpText(cmd: CliCommand, binary = 'opencli'): string {
   const lines: string[] = [
-    `Usage: ${formatUsage(cmd)}`,
+    `Usage: ${formatUsage(cmd, binary)}`,
     '',
     cmd.description,
     '',
@@ -629,7 +637,7 @@ export function formatCommandHelpText(cmd: CliCommand): string {
   if (cmd.defaultFormat) meta.push(`Default format: ${cmd.defaultFormat}`);
   if (cmd.aliases?.length) meta.push(`Aliases: ${cmd.aliases.join(', ')}`);
   lines.push(meta.join(' | '));
-  lines.push(`Example: ${formatCommandExample(cmd)}`);
+  lines.push(`Example: ${formatCommandExample(cmd, binary)}`);
   if (cmd.columns?.length) lines.push(`Output columns: ${cmd.columns.join(', ')}`);
   lines.push("Agent tip: use '--help -f yaml' for structured args/options.");
   lines.push('');

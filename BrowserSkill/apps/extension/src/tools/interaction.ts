@@ -35,6 +35,8 @@ import type {
   SelectParams,
   SelectResult,
 } from "@/transport/types";
+import type { AgentCursorEmitter } from "./agent-cursor";
+import type { AgentTaskStateEmitter } from "./agent-task-state";
 import { type ClickOverlayDeps, withClickOverlay } from "./click-overlay";
 import { attachDialogs, markDialogCursor } from "./dialogs";
 import { backendNodeToObject } from "./element-geometry";
@@ -55,6 +57,8 @@ import {
 import { resolveSnapshotRef } from "./snapshot-ref";
 
 export interface InteractionDeps extends ClickOverlayDeps {
+  agentCursor?: AgentCursorEmitter;
+  agentTaskState?: AgentTaskStateEmitter;
   /** Arm short popup observation immediately before native input dispatch. */
   onInputSent?: (tabId: number) => void;
   tabsApi: ChromeTabsApi;
@@ -74,6 +78,7 @@ export interface ResolvedActionTarget {
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_HOVER_SETTLE_MS = 200;
+const CLICK_TASK_STATE = "Clicking element";
 
 let defaultDeps: { cdp: ChromiumCdp; tabsApi: ChromeTabsApi } | null = null;
 function getDefaultDeps(): { cdp: ChromiumCdp; tabsApi: ChromeTabsApi } {
@@ -484,7 +489,7 @@ export async function handleClick(
 export async function clickResolvedTarget(
   ctx: SessionContext,
   resolved: ResolvedActionTarget,
-  params: Pick<ClickParams, "button" | "click_count" | "modifiers">,
+  params: Pick<ClickParams, "button" | "click_count" | "modifiers" | "desired_checked">,
   deps: InteractionDeps,
   markSent?: () => void,
 ): Promise<ClickResult | RpcError> {
@@ -517,6 +522,45 @@ export async function clickResolvedTarget(
   if (!Number.isSafeInteger(clickCount) || clickCount < 1) {
     return { code: "invalid_params", message: "click_count must be a positive integer" };
   }
+
+  let before: CheckableState | undefined;
+  if (params.desired_checked !== undefined) {
+    const state = await readCheckableState(deps, resolved);
+    if (isRpcError(state)) return state;
+    before = state;
+    if (!before.ok) {
+      return {
+        code: "invalid_params",
+        message: "target is not a checkbox, radio, switch, or aria-checked control",
+      };
+    }
+    if (before.disabled) {
+      return {
+        code: "permission_denied",
+        message: `target is disabled and cannot be ${params.desired_checked ? "checked" : "unchecked"}`,
+      };
+    }
+    if (
+      !params.desired_checked &&
+      (before.kind === "radio" || before.kind === "menuitemradio")
+    ) {
+      return { code: "invalid_params", message: "radio buttons cannot be unchecked directly" };
+    }
+    if (before.checked === params.desired_checked) {
+      return attachDialogs(deps.cdp, target.tabId, dialogCursor, {
+        tab_id: target.tabId,
+        used_ref: resolved.usedRef,
+        used_selector: resolved.usedSelector,
+        x: centre.x,
+        y: centre.y,
+        checked: params.desired_checked,
+        changed: false,
+        ...(before.kind ? { kind: before.kind } : {}),
+      });
+    }
+  }
+
+  deps.agentTaskState?.(target.tabId, ctx.sessionId, { state: CLICK_TASK_STATE });
   const error = await withClickOverlay(target.tabId, centre, deps, (verifyOverlay) =>
     dispatchClickAtPoint(
       target.tabId,
@@ -534,6 +578,28 @@ export async function clickResolvedTarget(
     ),
   );
   if (error) return error;
+  deps.agentCursor?.(target.tabId, ctx.sessionId, {
+    action: "click",
+    x: centre.x,
+    y: centre.y,
+  });
+
+  let checked: boolean | undefined;
+  let changed: boolean | undefined;
+  let kind: string | undefined;
+  if (params.desired_checked !== undefined) {
+    const after = await readCheckableState(deps, resolved);
+    if (isRpcError(after)) return after;
+    if (!after.ok || after.checked !== params.desired_checked) {
+      return {
+        code: "invalid_params",
+        message: `target did not become ${params.desired_checked ? "checked" : "unchecked"} after click`,
+      };
+    }
+    checked = after.checked;
+    changed = true;
+    kind = after.kind;
+  }
 
   return attachDialogs(deps.cdp, target.tabId, dialogCursor, {
     tab_id: target.tabId,
@@ -541,7 +607,80 @@ export async function clickResolvedTarget(
     used_selector: resolved.usedSelector,
     x: centre.x,
     y: centre.y,
+    ...(checked === undefined ? {} : { checked }),
+    ...(changed === undefined ? {} : { changed }),
+    ...(kind === undefined ? {} : { kind }),
   });
+}
+
+interface CheckableState {
+  ok: boolean;
+  checked?: boolean;
+  disabled?: boolean;
+  kind?: string;
+}
+
+async function readCheckableState(
+  deps: InteractionDeps,
+  resolved: ResolvedActionTarget,
+): Promise<CheckableState | RpcError> {
+  const nodeCdp = cdpRunnerForTarget(deps.cdp, resolved.cdpTarget);
+  const cleanupCdp = cdpRunnerForTarget(deps.cdp.resourceCleanup ?? deps.cdp, resolved.cdpTarget);
+  const objectIdOrErr = await backendNodeToObject(
+    nodeCdp,
+    resolved.tab.tabId,
+    resolved.backendNodeId,
+  );
+  if (isRpcError(objectIdOrErr)) return objectIdOrErr;
+  try {
+    const reply = await nodeCdp.send<{
+      result?: { value?: CheckableState };
+      exceptionDetails?: { exception?: { description?: string }; text?: string };
+    }>(resolved.tab.tabId, "Runtime.callFunctionOn", {
+      objectId: objectIdOrErr,
+      functionDeclaration: `function() {
+        const el = this;
+        if (!(el instanceof Element)) return { ok: false };
+        const tag = el.localName.toLowerCase();
+        const type = (el.getAttribute('type') || '').toLowerCase();
+        if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
+          return { ok: true, checked: !!el.checked, disabled: !!el.disabled, kind: type };
+        }
+        const role = (el.getAttribute('role') || '').toLowerCase();
+        if (['checkbox', 'switch', 'menuitemcheckbox', 'radio', 'menuitemradio'].includes(role)) {
+          const aria = (el.getAttribute('aria-checked') || '').toLowerCase();
+          return {
+            ok: true,
+            checked: aria === 'true' || aria === 'mixed',
+            disabled: el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('disabled'),
+            kind: role,
+          };
+        }
+        return { ok: false };
+      }`,
+      returnByValue: true,
+    });
+    if (reply.exceptionDetails) {
+      return {
+        code: "cdp_failed",
+        message:
+          reply.exceptionDetails.exception?.description ??
+          reply.exceptionDetails.text ??
+          "checkable state script failed",
+      };
+    }
+    const state = reply.result?.value;
+    if (!state || typeof state.ok !== "boolean") {
+      return { code: "cdp_failed", message: "checkable state script returned an invalid result" };
+    }
+    return state;
+  } catch (err) {
+    return { code: "cdp_failed", message: err instanceof Error ? err.message : String(err) };
+  } finally {
+    await cleanupCdp
+      .send(resolved.tab.tabId, "Runtime.releaseObject", { objectId: objectIdOrErr })
+      .catch(() => undefined);
+  }
 }
 
 /** Shared mouse lifecycle; visual clicks additionally verify their captured target. */
@@ -682,6 +821,7 @@ async function clickVisualPoint(
       async (verifyOverlay) => {
         const invalid = await validate();
         if (invalid) return { ...invalid, data: { ...invalid.data, effect_state: "none" } };
+        deps.agentTaskState?.(target.tabId, ctx.sessionId, { state: CLICK_TASK_STATE });
         const error = await dispatchClickAtPoint(
           target.tabId,
           point,
@@ -695,6 +835,11 @@ async function clickVisualPoint(
           markSent,
         );
         if (error) return error;
+        deps.agentCursor?.(target.tabId, ctx.sessionId, {
+          action: "click",
+          x: point.x,
+          y: point.y,
+        });
         return attachDialogs(deps.cdp, target.tabId, dialogCursor, {
           tab_id: target.tabId,
           used_ref: capture.ref,
@@ -767,6 +912,11 @@ export async function handleHover(
   }
 
   try {
+    deps.agentCursor?.(target.tabId, ctx.sessionId, {
+      action: "move",
+      x: centre.x,
+      y: centre.y,
+    });
     await deps.cdp.send(target.tabId, "Input.dispatchMouseEvent", {
       type: "mouseMoved",
       x: centre.x,
@@ -1175,6 +1325,26 @@ export async function handleFill(
     if (scrollErr) return scrollErr;
     if (throwIfAborted(deps.signal)) {
       return { code: "cancelled", message: "fill aborted" };
+    }
+    if (deps.agentCursor) {
+      const notify = deps.agentCursor;
+      void resolveNodeGeometry(deps.cdp, target.tabId, {
+        target: node.cdpTarget,
+        backendNodeId: node.backendNodeId,
+        ...(node.frameId ? { frameId: node.frameId } : {}),
+      })
+        .then((geometry) => {
+          if (!isRpcError(geometry)) {
+            notify(target.tabId, ctx.sessionId, {
+              action: "fill",
+              x: geometry.actionPoint.x,
+              y: geometry.actionPoint.y,
+            });
+          }
+        })
+        .catch((error) => {
+          console.debug("[bsk interaction] fill cursor geometry failed", error);
+        });
     }
     try {
       await nodeCdp.send(target.tabId, "DOM.focus", { backendNodeId: node.backendNodeId });

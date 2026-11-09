@@ -178,6 +178,7 @@
     "session": "セッション",
     "holdController": "{{name}} を一時停止",
     "resumeController": "{{name}} を再開",
+    "takeOver": "引き継ぐ",
     "status": "エージェントが操作中",
     "interrupt": "中断",
     "interrupting": "中断中…"

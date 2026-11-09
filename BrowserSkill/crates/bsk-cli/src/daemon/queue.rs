@@ -1119,6 +1119,7 @@ fn is_effect_aware_action(method: &Method) -> bool {
             | Method::ToolHover
             | Method::ToolScrollTo
             | Method::ToolEvaluate
+            | Method::ToolCdp
             | Method::ToolNavigate
             | Method::ToolNavigateBack
             | Method::ToolNavigateForward

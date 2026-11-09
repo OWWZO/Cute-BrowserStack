@@ -34,6 +34,7 @@ import type {
 } from "@/transport/types";
 import { BackgroundExecution } from "./background-execution";
 import { CdpReadGate, CdpReadTimeoutError, READ_TIMEOUT_MS } from "./command-deadline";
+import { redactBody } from "@/debug/redact";
 import {
   buildFrameGraph,
   type CdpFrameGraph,
@@ -126,8 +127,11 @@ const MAX_CONSOLE_STACK_FRAMES = 20;
 const MAX_NETWORK_BUFFER = 200;
 const MAX_NETWORK_FIELD_LENGTH = 4096;
 const MAX_NETWORK_REQUEST_META = 1024;
+const MAX_NETWORK_BODY_CHARS = 64 * 1024;
+const MAX_NETWORK_BODY_JOBS = 4;
 const FRAME_DISCOVERY_TIMEOUT_MS = 1000;
 const FRAME_DISCOVERY_QUIET_MS = 20;
+const NETWORK_BODY_SETTLE_MS = 2500;
 
 interface ParsedDialogOpening {
   type: JavaScriptDialogType;
@@ -146,7 +150,15 @@ interface NetworkRequestMeta {
   url: string;
   method?: string;
   resourceType?: string;
+  mimeType?: string;
   truncated: boolean;
+}
+
+interface NetworkBodyState {
+  entry: NetworkEntry;
+  target: CdpDebuggee & { tabId: number };
+  requestId: string;
+  mimeType?: string;
 }
 
 interface FrameDiscoveryState {
@@ -217,6 +229,10 @@ export class ChromiumCdp {
   private readonly networkSequences = new Map<number, number>();
   private readonly networkDomainsEnabledTabs = new Set<number>();
   private readonly networkRequestMeta = new Map<number, Map<string, NetworkRequestMeta>>();
+  private readonly networkBodies = new Map<string, NetworkBodyState>();
+  private readonly networkBodyQueues = new Map<number, NetworkBodyState[]>();
+  private readonly networkBodyJobs = new Map<number, Set<Promise<void>>>();
+  private readonly networkBodyActive = new Map<number, number>();
   private readonly frameDiscovery = new Map<number, FrameDiscoveryState>();
   private detachSubscription: { dispose(): void } | null = null;
   private dialogSubscription: { dispose(): void } | null = null;
@@ -635,6 +651,23 @@ export class ChromiumCdp {
     };
   }
 
+  /** Wait briefly for response body reads triggered by loadingFinished events. */
+  async settleNetworkBodies(tabId: number): Promise<void> {
+    const deadline = Date.now() + NETWORK_BODY_SETTLE_MS;
+    while (Date.now() < deadline) {
+      this.pumpNetworkBodies(tabId);
+      const jobs = [...(this.networkBodyJobs.get(tabId) ?? [])];
+      const queued = this.networkBodyQueues.get(tabId)?.length ?? 0;
+      if (jobs.length === 0 && queued === 0) return;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return;
+      await Promise.race([
+        Promise.allSettled(jobs),
+        new Promise<void>((resolve) => setTimeout(resolve, remaining)),
+      ]);
+    }
+  }
+
   /** Detach if attached; never throws. */
   async detach(tabId: number, expectedAttachmentId?: string): Promise<void> {
     if (expectedAttachmentId !== undefined && this.getAttachmentId(tabId) !== expectedAttachmentId)
@@ -761,6 +794,10 @@ export class ChromiumCdp {
     this.networkSequences.clear();
     this.networkDomainsEnabledTabs.clear();
     this.networkRequestMeta.clear();
+    this.networkBodies.clear();
+    this.networkBodyQueues.clear();
+    this.networkBodyJobs.clear();
+    this.networkBodyActive.clear();
     this.frameDiscovery.clear();
     this.readGate.clear();
     await Promise.all(
@@ -1267,19 +1304,46 @@ export class ChromiumCdp {
           this.rememberNetworkRequest(tabId, params);
           break;
         case "Network.responseReceived":
-          this.appendNetwork(
-            tabId,
-            parseNetworkResponse(this.getNetworkRequest(tabId, params), params),
-          );
+          {
+            const meta = this.getNetworkRequest(tabId, params);
+            const raw = (params ?? {}) as Record<string, unknown>;
+            const response = (raw.response ?? {}) as Record<string, unknown>;
+            if (meta && typeof response.mimeType === "string") meta.mimeType = response.mimeType;
+            const entry = this.appendNetwork(tabId, parseNetworkResponse(meta, params));
+            const requestId = typeof raw.requestId === "string" ? raw.requestId : undefined;
+            if (entry && requestId) {
+              this.networkBodies.set(this.networkBodyKey(tabId, source, requestId), {
+                entry,
+                target: { ...source, tabId },
+                requestId,
+                ...(meta?.mimeType ? { mimeType: meta.mimeType } : {}),
+              });
+            }
+          }
           break;
         case "Network.loadingFailed":
+          {
+            const raw = (params ?? {}) as Record<string, unknown>;
+            const requestId = typeof raw.requestId === "string" ? raw.requestId : undefined;
+            if (requestId)
+              this.networkBodies.delete(this.networkBodyKey(tabId, source, requestId));
+          }
           this.appendNetwork(
             tabId,
             parseNetworkFailure(this.getNetworkRequest(tabId, params, true), params),
           );
           break;
         case "Network.loadingFinished":
-          this.getNetworkRequest(tabId, params, true);
+          {
+            const meta = this.getNetworkRequest(tabId, params, true);
+            const raw = (params ?? {}) as Record<string, unknown>;
+            const requestId = typeof raw.requestId === "string" ? raw.requestId : undefined;
+            if (!requestId) break;
+            const key = this.networkBodyKey(tabId, source, requestId);
+            const body = this.networkBodies.get(key);
+            this.networkBodies.delete(key);
+            if (body) this.queueNetworkBody(tabId, { ...body, ...(meta?.mimeType ? { mimeType: meta.mimeType } : {}) });
+          }
           break;
       }
     };
@@ -1289,11 +1353,83 @@ export class ChromiumCdp {
     };
   }
 
-  private appendNetwork(tabId: number, entry: ParsedNetworkEntry | null): void {
-    if (!entry) return;
+  private appendNetwork(tabId: number, entry: ParsedNetworkEntry | null): NetworkEntry | null {
+    if (!entry) return null;
     const sequence = (this.networkSequences.get(tabId) ?? 0) + 1;
     this.networkSequences.set(tabId, sequence);
-    appendBoundedEntry(this.networkBuffers, tabId, { ...entry, sequence }, MAX_NETWORK_BUFFER);
+    const stored = { ...entry, sequence };
+    appendBoundedEntry(this.networkBuffers, tabId, stored, MAX_NETWORK_BUFFER);
+    return stored;
+  }
+
+  private networkBodyKey(tabId: number, source: CdpDebuggee, requestId: string): string {
+    return `${tabId}:${source.sessionId ?? "root"}:${requestId}`;
+  }
+
+  private queueNetworkBody(tabId: number, body: NetworkBodyState): void {
+    if (
+      body.mimeType &&
+      !/^(?:text\/|application\/(?:[\w.+-]*json|javascript|xml|x-www-form-urlencoded))/i.test(
+        body.mimeType,
+      )
+    )
+      return;
+    const queue = this.networkBodyQueues.get(tabId) ?? [];
+    queue.push(body);
+    this.networkBodyQueues.set(tabId, queue);
+    this.pumpNetworkBodies(tabId);
+  }
+
+  private pumpNetworkBodies(tabId: number): void {
+    const queue = this.networkBodyQueues.get(tabId);
+    if (!queue?.length) return;
+    let active = this.networkBodyActive.get(tabId) ?? 0;
+    while (active < MAX_NETWORK_BODY_JOBS && queue.length) {
+      const body = queue.shift() as NetworkBodyState;
+      active += 1;
+      this.networkBodyActive.set(tabId, active);
+      const job = this.readNetworkBody(tabId, body).finally(() => {
+        const remaining = (this.networkBodyActive.get(tabId) ?? 1) - 1;
+        if (remaining > 0) this.networkBodyActive.set(tabId, remaining);
+        else this.networkBodyActive.delete(tabId);
+        const jobs = this.networkBodyJobs.get(tabId);
+        jobs?.delete(job);
+        if (jobs?.size === 0) this.networkBodyJobs.delete(tabId);
+        this.pumpNetworkBodies(tabId);
+      });
+      const jobs = this.networkBodyJobs.get(tabId) ?? new Set<Promise<void>>();
+      jobs.add(job);
+      this.networkBodyJobs.set(tabId, jobs);
+    }
+  }
+
+  private async readNetworkBody(tabId: number, body: NetworkBodyState): Promise<void> {
+    try {
+      const result = await this.sendAttached<{ body?: string; base64Encoded?: boolean }>(
+        body.target,
+        "Network.getResponseBody",
+        { requestId: body.requestId },
+      );
+      if (!this.networkBuffers.get(tabId)?.includes(body.entry)) return;
+      if (typeof result?.body !== "string") return;
+      let text = result.body;
+      if (result.base64Encoded) {
+        if (text.length > MAX_NETWORK_BODY_CHARS * 2) return;
+        text = new TextDecoder().decode(
+          Uint8Array.from(atob(text), (char) => char.charCodeAt(0)),
+        );
+      }
+      const fullSize = text.length;
+      const retained = redactBody(text, body.mimeType ?? "");
+      const preview = retained.text.slice(0, MAX_NETWORK_BODY_CHARS);
+      body.entry.response_preview = preview;
+      body.entry.response_body_full_size = fullSize;
+      if (retained.truncated || retained.reason || preview.length < retained.text.length)
+        body.entry.response_preview_truncated = true;
+    } catch {
+      // Body retrieval is best-effort: redirects, cache hits and detached tabs
+      // legitimately have no browser-buffered response body.
+    }
   }
 
   /** Remember `requestWillBeSent` metadata so responses/failures can be attributed. */
@@ -1349,6 +1485,11 @@ export class ChromiumCdp {
     this.networkSequences.delete(tabId);
     this.networkDomainsEnabledTabs.delete(tabId);
     this.networkRequestMeta.delete(tabId);
+    for (const key of this.networkBodies.keys())
+      if (key.startsWith(`${tabId}:`)) this.networkBodies.delete(key);
+    this.networkBodyQueues.delete(tabId);
+    this.networkBodyJobs.delete(tabId);
+    this.networkBodyActive.delete(tabId);
   }
 
   private bindAutoDetach(): void {
@@ -1717,6 +1858,15 @@ function projectNetworkEntry(entry: NetworkEntry, maxTextChars: number): Network
     resource_type: entry.resource_type,
     error_text: projectedError?.text,
     timestamp: entry.timestamp,
+    ...(entry.response_preview !== undefined
+      ? { response_preview: entry.response_preview }
+      : {}),
+    ...(entry.response_preview_truncated === true
+      ? { response_preview_truncated: true }
+      : {}),
+    ...(entry.response_body_full_size !== undefined
+      ? { response_body_full_size: entry.response_body_full_size }
+      : {}),
     truncated:
       entry.truncated || (projectedUrl?.truncated ?? false) || (projectedError?.truncated ?? false),
   };

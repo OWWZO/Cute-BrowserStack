@@ -3,7 +3,7 @@
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { build } from "esbuild";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { CdpFrame, CdpTarget } from "@/browser-driver/frame-graph";
 import { pointerTargetValidator } from "@/cooperation/pointer-target";
 import { SessionManager } from "@/session-manager/manager";
@@ -138,6 +138,7 @@ async function harness(targetId: string, background: boolean) {
   cdp.verifyPointerTarget = pointerTargetValidator(cdp);
   const deps = {
     cdp,
+    agentCursor: vi.fn(),
     tabsApi: {
       get: async (id: number) => ({ id, windowId: 100, active: !background }) as chrome.tabs.Tab,
       query: async () => [{ id: 4, windowId: 100, active: !background } as chrome.tabs.Tab],
@@ -147,6 +148,7 @@ async function harness(targetId: string, background: boolean) {
     ctx,
     cdp,
     calls,
+    agentCursor: deps.agentCursor,
     evaluate,
     frames,
     setHook: (h: Hook) => {
@@ -379,6 +381,17 @@ describe.skipIf(!process.env.BSK_DRAG_CHROME)("real browser drag", () => {
         }),
       );
       expect(await h.evaluate("window.drops")).toBe(1);
+      expect(h.agentCursor).toHaveBeenCalledWith(
+        4,
+        "aa11",
+        expect.objectContaining({
+          action: "drag",
+          durationMs: 100,
+          path: expect.arrayContaining([
+            expect.objectContaining({ x: expect.any(Number), y: expect.any(Number) }),
+          ]),
+        }),
+      );
     }));
   it("distinguishes duplicate names using VOM refs", async () =>
     withPage(async (h) => {

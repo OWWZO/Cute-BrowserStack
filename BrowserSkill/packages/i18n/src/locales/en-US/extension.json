@@ -178,6 +178,7 @@
     "session": "Session",
     "holdController": "Pause {{name}}",
     "resumeController": "Resume {{name}}",
+    "takeOver": "Take over",
     "status": "Agent controlling",
     "interrupt": "Interrupt",
     "interrupting": "Interrupting…"

@@ -178,6 +178,7 @@
     "session": "세션",
     "holdController": "{{name}} 일시 중지",
     "resumeController": "{{name}} 재개",
+    "takeOver": "인수",
     "status": "에이전트가 제어 중",
     "interrupt": "중단",
     "interrupting": "중단 중…"

@@ -2,6 +2,7 @@ import { ChromiumCdp } from "@/browser-driver/chromium-cdp";
 import { type CdpTarget, cdpTargetKey } from "@/browser-driver/frame-graph";
 import type { SessionContext, SessionManager } from "@/session-manager/manager";
 import type { RpcError, WheelParams, WheelResult } from "@/transport/types";
+import type { AgentCursorEmitter } from "./agent-cursor";
 import { attachDialogs, markDialogCursor } from "./dialogs";
 import { cdpError, rpcError } from "./errors";
 import { resolveNodeGeometry } from "./frame-geometry";
@@ -23,6 +24,7 @@ import {
 export interface WheelDeps {
   cdp: CdpRunner;
   tabsApi: ChromeTabsApi;
+  agentCursor?: AgentCursorEmitter;
   signal?: AbortSignal;
   /** Temporarily disable the Agent Window overlay's input blocker. */
   bypassOverlay?: (tabId: number, enabled: boolean) => Promise<void>;
@@ -139,6 +141,11 @@ export async function handleWheel(
         await deps.bypassOverlay(target.tabId, true);
       }
       const modifiers = modifiersBitfield(params.modifiers);
+      deps.agentCursor?.(target.tabId, ctx.sessionId, {
+        action: "wheel",
+        x: point.x,
+        y: point.y,
+      });
       await cdp.send(target.tabId, "Input.dispatchMouseEvent", {
         type: "mouseMoved",
         x: point.x,

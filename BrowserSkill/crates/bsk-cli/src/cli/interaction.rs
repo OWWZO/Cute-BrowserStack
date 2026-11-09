@@ -174,6 +174,7 @@ pub fn dispatch_click(args: ClickArgs, format: Format) -> Result<(), CliError> {
             Some(modifiers)
         },
         timeout_ms: Some(args.timeout),
+        desired_checked: None,
     };
     let reply: ClickResult = call(
         info.sock_path,

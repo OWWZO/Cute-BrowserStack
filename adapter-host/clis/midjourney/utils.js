@@ -751,11 +751,19 @@ export async function downloadRenderedVideo(page, jobId, index, kind, outputDir,
     return true;
   }, config.label));
   if (!marked) throw new CommandExecutionError(`Midjourney did not expose "${config.label}" for video ${jobId}`);
-  await page.click('[data-opencli-video-download="1"]');
-  if (typeof page.waitForDownload !== 'function') {
-    throw new CommandExecutionError('Browser Bridge download lifecycle support is required for social video/GIF export');
+  const downloadTarget = '[data-opencli-video-download="1"]';
+  let downloaded;
+  if (typeof page.download === 'function') {
+    // BSK downloads are click-and-capture primitives, so the target is passed
+    // directly instead of clicking first and observing a browser-global event.
+    downloaded = await page.download(downloadTarget, { timeoutMs: 60_000 });
+  } else {
+    await page.click(downloadTarget);
+    if (typeof page.waitForDownload !== 'function') {
+      throw new CommandExecutionError('Browser Bridge download lifecycle support is required for social video/GIF export');
+    }
+    downloaded = await page.waitForDownload(jobId, 60_000);
   }
-  const downloaded = await page.waitForDownload(jobId, 60_000);
   if (!downloaded?.downloaded || downloaded.state !== 'complete' || !downloaded.filename) {
     throw new CommandExecutionError(`Midjourney ${kind} download did not complete: ${downloaded?.error || downloaded?.state || 'unknown'}`);
   }

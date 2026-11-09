@@ -99,6 +99,21 @@ describe('commanderAdapter arg passing', () => {
     );
   });
 
+  it('passes the explicit bsk browser backend to executeCommand', async () => {
+    const program = new Command();
+    const siteCmd = program.command('paperreview');
+    registerCommandToProgram(siteCmd, cmd, 'bsk');
+
+    await program.parseAsync(['node', 'bsk', 'paperreview', 'submit', './paper.pdf']);
+
+    expect(mockExecuteCommand).toHaveBeenCalledWith(
+      expect.objectContaining({ site: 'paperreview', name: 'submit' }),
+      expect.objectContaining({ pdf: './paper.pdf' }),
+      false,
+      expect.objectContaining({ browserBackend: 'bsk' }),
+    );
+  });
+
   it('rejects invalid bool values before calling executeCommand', async () => {
     const program = new Command();
     const siteCmd = program.command('paperreview');

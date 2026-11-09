@@ -59,6 +59,8 @@ import { isRequestFrame } from "@/transport/types";
 import { videoError } from "@/video/errors";
 import type { VideoManager } from "@/video/manager";
 import type { VideoParams } from "@/video/types";
+import { type AgentCursorEmitter, createAgentCursorEmitter } from "./agent-cursor";
+import { type AgentTaskStateEmitter, createAgentTaskStateEmitter } from "./agent-task-state";
 import { auditContext } from "./audit-context";
 import { prepareBackgroundExecution } from "./background-execution";
 import { handleCdp } from "./cdp";
@@ -179,6 +181,10 @@ export interface DispatcherDeps {
   interactionPreferences?: InteractionPreferenceStore;
   /** i18n notification copy for `tool.request_help` (resolved per-call). */
   helpNotificationCopy?: () => { title: string; body: string };
+  /** Injected in tests; production uses the in-page visual bridge. */
+  agentCursor?: AgentCursorEmitter;
+  /** Injected in tests; task text uses its own visual channel. */
+  agentTaskState?: AgentTaskStateEmitter;
 }
 
 /** Tools whose page input can make the page open another tab or window. */
@@ -239,6 +245,8 @@ export class ToolDispatcher {
   private readonly approveBorrow?: BorrowConfirmationApprover;
   private readonly interactionPreferences?: InteractionPreferenceStore;
   private readonly helpNotificationCopy?: () => { title: string; body: string };
+  private readonly agentCursor: AgentCursorEmitter;
+  private readonly agentTaskState: AgentTaskStateEmitter;
   private subscription: { dispose(): void } | null = null;
   private readonly hoverBypassTabs = new Map<number, string>();
   private readonly hoverLatches = new Map<number, HoverLatch>();
@@ -273,6 +281,8 @@ export class ToolDispatcher {
     this.approveBorrow = deps.approveBorrow;
     this.interactionPreferences = deps.interactionPreferences;
     this.helpNotificationCopy = deps.helpNotificationCopy;
+    this.agentCursor = deps.agentCursor ?? createAgentCursorEmitter();
+    this.agentTaskState = deps.agentTaskState ?? createAgentTaskStateEmitter();
   }
 
   start(): void {
@@ -1063,6 +1073,8 @@ export class ToolDispatcher {
                     signal,
                     bypassOverlay,
                     onInputSent,
+                    agentCursor: this.agentCursor,
+                    agentTaskState: this.agentTaskState,
                   }
                 : undefined,
             ),
@@ -1081,6 +1093,7 @@ export class ToolDispatcher {
                 bypassOverlay: (tabId, enabled) =>
                   this.setHoverBypass((req.params as HoverParams).session_id, tabId, enabled),
                 keepOverlayBypassAfterHover: true,
+                agentCursor: this.agentCursor,
               }
             : undefined,
         );
@@ -1093,7 +1106,16 @@ export class ToolDispatcher {
             handleDrag(
               this.sessions,
               req.params as DragParams,
-              cdp ? { cdp, tabsApi: chromeTabsApi, signal, bypassOverlay, onInputSent } : undefined,
+              cdp
+                ? {
+                    cdp,
+                    tabsApi: chromeTabsApi,
+                    signal,
+                    bypassOverlay,
+                    onInputSent,
+                    agentCursor: this.agentCursor,
+                  }
+                : undefined,
             ),
           { releaseAfter: true },
           signal,
@@ -1105,7 +1127,15 @@ export class ToolDispatcher {
             handleWheel(
               this.sessions,
               req.params as WheelParams,
-              cdp ? { cdp, tabsApi: chromeTabsApi, signal, bypassOverlay } : undefined,
+              cdp
+                ? {
+                    cdp,
+                    tabsApi: chromeTabsApi,
+                    signal,
+                    bypassOverlay,
+                    agentCursor: this.agentCursor,
+                  }
+                : undefined,
             ),
           { releaseAfter: true },
           signal,
@@ -1150,7 +1180,9 @@ export class ToolDispatcher {
             handleFill(
               this.sessions,
               req.params as FillParams,
-              cdp ? { cdp, tabsApi: chromeTabsApi, signal } : undefined,
+              cdp
+                ? { cdp, tabsApi: chromeTabsApi, signal, agentCursor: this.agentCursor }
+                : undefined,
             ),
           signal,
         );

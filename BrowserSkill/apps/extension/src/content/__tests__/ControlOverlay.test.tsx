@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ControlOverlay } from "../ControlOverlay";
 
@@ -26,7 +26,7 @@ describe("ControlOverlay fallback", () => {
     expect(getByText("Codex")).toBeTruthy();
     expect(getByText("<b>Search</b>")).toBeTruthy();
     expect(getByText("aaaa")).toBeTruthy();
-    expect(getByRole("button", { name: "暂停 Codex" })).toBeTruthy();
+    expect(getByRole("button", { name: "接管" })).toBeTruthy();
     expect(container.querySelector(".bsk-controller-details b")).toBeNull();
     rerender(
       <ControlOverlay
@@ -60,7 +60,7 @@ describe("ControlOverlay fallback", () => {
 
     expect(container.querySelector("[data-slot='control-overlay-card']")).not.toBeNull();
     expect(getByRole("status").textContent).toBe("Agent 正在控制");
-    expect((getByRole("button", { name: "停止任务" }) as HTMLButtonElement).disabled).toBe(false);
+    expect((getByRole("button", { name: "终止任务" }) as HTMLButtonElement).disabled).toBe(false);
     expect(queryByRole("button", { name: "暂停 Agent" })).toBeNull();
     expect(sendMessage).not.toHaveBeenCalled();
   });
@@ -155,6 +155,124 @@ describe("ControlOverlay fallback", () => {
     expect(scroll()).toBe(true);
   });
 
+  it("drags the toolbar inside the viewport without triggering its actions", () => {
+    const onInterrupt = vi.fn();
+    const { container, getByText } = render(
+      <ControlOverlay
+        visible
+        interrupting={false}
+        automationBypass={false}
+        onInterrupt={onInterrupt}
+      />,
+    );
+    const toolbar = container.querySelector<HTMLElement>("[data-slot='control-overlay-card']")!;
+    vi.spyOn(toolbar, "getBoundingClientRect").mockReturnValue({
+      x: 102,
+      y: 650,
+      left: 102,
+      top: 650,
+      right: 802,
+      bottom: 718,
+      width: 700,
+      height: 68,
+      toJSON: () => {},
+    });
+
+    fireEvent.pointerDown(toolbar, {
+      button: 0,
+      pointerId: 1,
+      clientX: 200,
+      clientY: 700,
+    });
+    fireEvent.pointerMove(toolbar, {
+      pointerId: 1,
+      clientX: 250,
+      clientY: 660,
+    });
+
+    expect(toolbar.style.left).toBe("152px");
+    expect(toolbar.style.top).toBe("610px");
+    expect(toolbar.dataset.dragging).toBe("true");
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(onInterrupt).not.toHaveBeenCalled();
+
+    fireEvent.pointerUp(toolbar, { pointerId: 1, clientX: 250, clientY: 660 });
+    expect(toolbar.dataset.dragging).toBeUndefined();
+    expect(getByText("Agent 正在控制")).toBeTruthy();
+  });
+
+  it("keeps toolbar buttons clickable instead of starting a drag", () => {
+    const onInterrupt = vi.fn();
+    const { getByRole } = render(
+      <ControlOverlay
+        visible
+        interrupting={false}
+        automationBypass={false}
+        onInterrupt={onInterrupt}
+      />,
+    );
+    const toolbar = getByRole("toolbar");
+    const stop = getByRole("button", { name: "终止任务" });
+
+    fireEvent.pointerDown(stop, {
+      button: 0,
+      pointerId: 2,
+      clientX: 400,
+      clientY: 700,
+    });
+    fireEvent.pointerMove(toolbar, {
+      pointerId: 2,
+      clientX: 100,
+      clientY: 200,
+    });
+
+    expect(toolbar.style.left).toBe("");
+    expect(toolbar.dataset.dragging).toBeUndefined();
+    fireEvent.click(stop);
+    expect(onInterrupt).toHaveBeenCalledTimes(1);
+  });
+
+  it("pulls a dragged toolbar back inside the viewport after a resize", () => {
+    const innerWidth = vi.spyOn(window, "innerWidth", "get").mockReturnValue(1200);
+    const { getByRole } = render(
+      <ControlOverlay
+        visible
+        interrupting={false}
+        automationBypass={false}
+        onInterrupt={() => {}}
+      />,
+    );
+    const toolbar = getByRole("toolbar");
+    vi.spyOn(toolbar, "getBoundingClientRect").mockReturnValue({
+      x: 500,
+      y: 650,
+      left: 500,
+      top: 650,
+      right: 1100,
+      bottom: 718,
+      width: 600,
+      height: 68,
+      toJSON: () => {},
+    });
+
+    fireEvent.pointerDown(toolbar, {
+      button: 0,
+      pointerId: 3,
+      clientX: 600,
+      clientY: 700,
+    });
+    fireEvent.pointerMove(toolbar, {
+      pointerId: 3,
+      clientX: 650,
+      clientY: 700,
+    });
+    expect(toolbar.style.left).toBe("550px");
+
+    innerWidth.mockReturnValue(800);
+    act(() => window.dispatchEvent(new Event("resize")));
+    expect(toolbar.style.left).toBe("188px");
+  });
+
   describe("control glow", () => {
     function renderGlow() {
       const { container } = render(
@@ -184,14 +302,14 @@ describe("ControlOverlay fallback", () => {
         )
         .map((rule) => rule.style.animation);
 
-    it("paints the glow once and pulses only a pre-painted layer's opacity, twice", () => {
+    it("paints the glow once and breathes only a pre-painted layer's opacity", () => {
       const { container, rules, glow, pulse } = renderGlow();
 
       // The viewport-sized shadows are static paint, never animated themselves.
       expect(glow.style.boxShadow).toContain("inset");
       expect(glow.style.animation).toBe("");
       expect(pulse.style.boxShadow).toContain("inset");
-      expect(pulse.style.opacity).toBe("0");
+      expect(pulse.style.opacity).toBe("0.3");
 
       const keyframes = rules.filter(
         (rule): rule is CSSKeyframesRule => rule instanceof CSSKeyframesRule,
@@ -202,9 +320,8 @@ describe("ControlOverlay fallback", () => {
         expect(Array.from({ length: style.length }, (_, i) => style.item(i))).toEqual(["opacity"]);
       }
 
-      expect(animationsFor(pulse, rules)).toEqual(["bsk-breathe 3s ease-in-out 2"]);
-      for (const element of container.querySelectorAll("*"))
-        expect(getComputedStyle(element).animation).not.toContain("infinite");
+      expect(animationsFor(pulse, rules)).toEqual(["bsk-breathe 3s ease-in-out infinite"]);
+      expect(container.querySelector('[data-slot="control-overlay-pulse"]')).toBe(pulse);
     });
 
     it("keeps only the static glow under prefers-reduced-motion", () => {

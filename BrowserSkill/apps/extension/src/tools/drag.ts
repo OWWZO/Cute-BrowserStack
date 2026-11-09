@@ -318,6 +318,13 @@ export async function handleDrag(
                 const duration = params.duration_ms ?? 500;
                 const steps = Math.max(2, Math.ceil(duration / 16));
                 const started = Date.now();
+                deps.agentCursor?.(tab.tabId, ctx.sessionId, {
+                  action: "drag",
+                  x: start.x,
+                  y: start.y,
+                  durationMs: duration,
+                  path: [start, end],
+                });
                 for (let step = 1; step <= steps; step++) {
                   await pause(started + (duration * step) / steps - Date.now());
                   const ratio = step / steps;

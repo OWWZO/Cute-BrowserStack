@@ -41,6 +41,8 @@ export const METHOD_EFFECT: Record<UpstreamMethod, MethodEffect> = {
   'tool.download': 'BrowserMutation',
   // The daemon cannot tell a `document.title` read from `form.submit()`.
   'tool.evaluate': 'BrowserMutation',
+  // The caller chooses the CDP method, so treat the whole primitive as a write.
+  'tool.cdp': 'BrowserMutation',
   // May navigate via optional `url` and changes Agent Window chrome.
   'tool.record_start': 'BrowserMutation',
   'tool.dialog_accept': 'BrowserMutation',
@@ -58,6 +60,8 @@ export const METHOD_EFFECT: Record<UpstreamMethod, MethodEffect> = {
   'tool.screenshot': 'PassiveRead',
   'tool.screenshot_read': 'PassiveRead',
   'tool.console': 'PassiveRead',
+  'tool.cookies': 'PassiveRead',
+  'tool.frames': 'PassiveRead',
   'tool.network': 'PassiveRead',
   'tool.wait_for_navigation': 'PassiveRead',
   'tool.wait_for_element': 'PassiveRead',
@@ -103,12 +107,7 @@ type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ?
 type Expect<T extends true> = T;
 type _AllMethodsClassified = Expect<Equal<keyof typeof METHOD_EFFECT, UpstreamMethod>>;
 
-/**
- * Extension-only methods have no Rust counterpart, so their effects are
- * declared here. They follow the same judgment calls: cookie and frame reads
- * inspect state, `cdp` is treated as a mutation for the same reason
- * `tool.evaluate` is — the caller picks the command.
- */
+/** Browser primitives are also declared here for callers that group them. */
 export const EXTENSION_METHOD_EFFECT: Record<ExtensionMethod, MethodEffect> = {
   'tool.cookies': 'PassiveRead',
   'tool.frames': 'PassiveRead',

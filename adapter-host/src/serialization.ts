@@ -36,7 +36,7 @@ export function serializeArg(a: Arg): SerializedArg {
 }
 
 /** Full command metadata for structured output (json/yaml). */
-export function serializeCommand(cmd: CliCommand) {
+export function serializeCommand(cmd: CliCommand, binary = 'opencli') {
   return {
     command: fullName(cmd),
     site: cmd.site,
@@ -49,7 +49,7 @@ export function serializeCommand(cmd: CliCommand) {
     args: cmd.args.map(serializeArg),
     columns: cmd.columns ?? [],
     domain: cmd.domain ?? null,
-    example: formatCommandExample(cmd),
+    example: formatCommandExample(cmd, binary),
     defaultFormat: cmd.defaultFormat ?? null,
     siteSession: cmd.siteSession ?? null,
   };
@@ -77,9 +77,9 @@ function formatValuePlaceholder(name: string): string {
 }
 
 /** Agent-facing canonical invocation. Adapter authors may override with `example`. */
-export function formatCommandExample(cmd: CliCommand): string {
+export function formatCommandExample(cmd: CliCommand, binary = 'opencli'): string {
   if (cmd.example?.trim()) return cmd.example.trim();
-  const parts = ['opencli', cmd.site, cmd.name];
+  const parts = [binary, cmd.site, cmd.name];
   for (const arg of cmd.args) {
     if (arg.positional && arg.required) {
       parts.push(formatValuePlaceholder(arg.name));

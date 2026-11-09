@@ -1365,6 +1365,91 @@ describe("ChromiumCdp", () => {
     ]);
   });
 
+  it("captures a bounded text response preview after loading finishes", async () => {
+    const { api, onEvent } = fakeApi();
+    vi.mocked(api.sendCommand).mockImplementation(async (_target, method) => {
+      if (method === "Network.getResponseBody") return { body: '{"ok":true}' };
+      return {};
+    });
+    const cdp = new ChromiumCdp(api);
+    await cdp.ensureAttached(31);
+    onEvent.fire({ tabId: 31 }, "Network.requestWillBeSent", {
+      requestId: "body",
+      request: { url: "https://one.test/api", method: "GET" },
+      type: "Fetch",
+    });
+    onEvent.fire({ tabId: 31 }, "Network.responseReceived", {
+      requestId: "body",
+      response: { status: 200, mimeType: "application/json" },
+      type: "Fetch",
+    });
+    onEvent.fire({ tabId: 31 }, "Network.loadingFinished", { requestId: "body" });
+
+    await cdp.settleNetworkBodies(31);
+
+    expect(cdp.networkEntriesSince(31, 0, 50, 1000).entries).toMatchObject([
+      {
+        kind: "response",
+        response_preview: '{"ok":true}',
+        response_body_full_size: 11,
+      },
+    ]);
+    expect(api.sendCommand).toHaveBeenCalledWith(
+      { tabId: 31 },
+      "Network.getResponseBody",
+      { requestId: "body" },
+    );
+  });
+
+  it("redacts secrets before exposing a response preview", async () => {
+    const { api, onEvent } = fakeApi();
+    vi.mocked(api.sendCommand).mockImplementation(async (_target, method) => {
+      if (method === "Network.getResponseBody")
+        return { body: '{"token":"secret-value","ok":true}' };
+      return {};
+    });
+    const cdp = new ChromiumCdp(api);
+    await cdp.ensureAttached(31);
+    onEvent.fire({ tabId: 31 }, "Network.requestWillBeSent", {
+      requestId: "secret",
+      request: { url: "https://one.test/api", method: "GET" },
+    });
+    onEvent.fire({ tabId: 31 }, "Network.responseReceived", {
+      requestId: "secret",
+      response: { status: 200, mimeType: "application/json" },
+    });
+    onEvent.fire({ tabId: 31 }, "Network.loadingFinished", { requestId: "secret" });
+
+    await cdp.settleNetworkBodies(31);
+
+    const entry = cdp.networkEntriesSince(31, 0, 50, 1000).entries[0];
+    expect(entry.response_preview).toContain("[redacted]");
+    expect(entry.response_preview).not.toContain("secret-value");
+  });
+
+  it("does not expose bodies for non-text responses", async () => {
+    const { api, onEvent } = fakeApi();
+    const cdp = new ChromiumCdp(api);
+    await cdp.ensureAttached(31);
+    onEvent.fire({ tabId: 31 }, "Network.requestWillBeSent", {
+      requestId: "image",
+      request: { url: "https://one.test/image.png", method: "GET" },
+    });
+    onEvent.fire({ tabId: 31 }, "Network.responseReceived", {
+      requestId: "image",
+      response: { status: 200, mimeType: "image/png" },
+    });
+    onEvent.fire({ tabId: 31 }, "Network.loadingFinished", { requestId: "image" });
+
+    await cdp.settleNetworkBodies(31);
+
+    expect(api.sendCommand).not.toHaveBeenCalledWith(
+      { tabId: 31 },
+      "Network.getResponseBody",
+      { requestId: "image" },
+    );
+  });
+
   it("clears request metadata when loading finishes", async () => {
     const { api, onEvent } = fakeApi();
     const cdp = new ChromiumCdp(api);

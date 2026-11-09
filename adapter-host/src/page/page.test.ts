@@ -25,6 +25,21 @@ describe('getBrowserFactory with BROWSER_BACKEND', () => {
       else process.env.BROWSER_BACKEND = previous;
     }
   });
+
+  it('lets an explicit opencli entry override BROWSER_BACKEND=bsk', () => {
+    const previous = process.env.BROWSER_BACKEND;
+    process.env.BROWSER_BACKEND = 'bsk';
+    try {
+      expect(getBrowserFactory('xianyu', 'opencli').name).toBe('BrowserBridge');
+    } finally {
+      if (previous === undefined) delete process.env.BROWSER_BACKEND;
+      else process.env.BROWSER_BACKEND = previous;
+    }
+  });
+
+  it('lets an explicit bsk entry select BskBrowserFactory', () => {
+    expect(getBrowserFactory('xianyu', 'bsk').name).toBe('BskBrowserFactory');
+  });
 });
 
 describe('OpenCliPage', () => {
@@ -155,13 +170,7 @@ describe('OpenCliPage', () => {
  */
 // evaluateWithArgs IS implemented (safe-arg evaluate, see cute-page.ts).
 const NOT_IMPLEMENTED_METHODS = [
-  'setChecked', 'uploadFiles', 'drag',
-  'getFormState', 'waitForDownload', 'autoScroll', 'installInterceptor',
-  'getInterceptedRequests', 'waitForCapture', 'annotatedScreenshot',
-  'startNetworkCapture', 'readNetworkCapture', 'setFileInput', 'insertText',
-  'closeWindow', 'getActivePage', 'setActivePage', 'cdp',
-  'handleJavaScriptDialog', 'frames', 'evaluateInFrame', 'nativeClick',
-  'nativeType', 'nativeKeyPress',
+  'waitForDownload', 'annotatedScreenshot',
 ] as const;
 
 describe('CutePage', () => {
@@ -200,11 +209,11 @@ describe('CutePage', () => {
     const page = new CutePage(handle);
     await expect(page.setFileInput(['/tmp/a.png'])).rejects.toBeInstanceOf(NotImplementedError);
     // Explicitly assert no silent empty-array / false return path.
-    await expect(page.getInterceptedRequests()).rejects.not.toBeUndefined();
+    await expect(page.annotatedScreenshot()).rejects.not.toBeUndefined();
   });
 
   it('names the bsk alternative in the error message', async () => {
     const page = new CutePage(handle);
-    await expect(page.installInterceptor('/api')).rejects.toThrow(/tool\.network/);
+    await expect(page.setFileInput(['/tmp/a.png'])).rejects.toThrow(/file staging/);
   });
 });

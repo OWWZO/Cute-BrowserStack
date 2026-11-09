@@ -3,6 +3,10 @@ import { I18nextProvider } from "@browser-skill/i18n/react";
 import React from "react";
 import { flushSync } from "react-dom";
 import ReactDOM from "react-dom/client";
+import {
+  type AgentCursorController,
+  createAgentCursorController,
+} from "@/content/agent-cursor";
 import { BorrowConfirmationOverlay } from "@/content/BorrowConfirmationOverlay";
 import { ControlOverlay } from "@/content/ControlOverlay";
 import { createCaptureSuppressController } from "@/content/capture-suppress";
@@ -12,6 +16,14 @@ import { createInputPassthroughController } from "@/content/input-passthrough";
 import overlayCss from "@/content/overlay.css?inline";
 import { OverlayController, shouldShowAgentControlOverlay } from "@/content/overlay-controller";
 import { RecordOverlay } from "@/content/RecordOverlay";
+import {
+  type AgentCursorMessage,
+  isAgentCursorMessage,
+} from "@/lib/agent-cursor-bridge";
+import {
+  type AgentTaskStateMessage,
+  isAgentTaskStateMessage,
+} from "@/lib/agent-task-state-bridge";
 import {
   type CaptureSuppressAck,
   type CaptureSuppressMessage,
@@ -81,6 +93,7 @@ export default defineContentScript({
     let reactRoot: ReactDOM.Root | null = null;
     let overlayHost: HTMLElement | null = null;
     let overlayContainer: HTMLElement | null = null;
+    let agentCursor: AgentCursorController | null = null;
     let activeAgentState: OverlayAgentStateMessage | null = null;
     const overlayVersions = new OverlayVersionGate();
     let hostLossReported = false;
@@ -122,6 +135,12 @@ export default defineContentScript({
         overlayHost = shadowHost;
         overlayContainer = container;
         hostLossReported = false;
+        try {
+          agentCursor = createAgentCursorController(container);
+        } catch (error) {
+          console.debug("[bsk overlay] agent cursor mount failed", error);
+          agentCursor = null;
+        }
         // A host rebuilt mid-capture must stay hidden until `end` arrives.
         captureSuppress.onHostMounted(shadowHost);
         inputPassthrough.onHostMounted(shadowHost);
@@ -134,6 +153,8 @@ export default defineContentScript({
         return reactRoot;
       },
       onRemove(root) {
+        agentCursor?.dispose();
+        agentCursor = null;
         overlayHost = null;
         overlayContainer = null;
         root?.unmount();
@@ -274,7 +295,10 @@ export default defineContentScript({
     }
 
     function applyOverlayState(state: OverlayAgentStateMessage): void {
-      if (overlays.snapshot().activeSessionId !== state.sessionId) inputPassthrough.reset();
+      if (overlays.snapshot().activeSessionId !== state.sessionId) {
+        inputPassthrough.reset();
+        agentCursor?.clear();
+      }
       activeAgentState = state;
       overlays.applyAgentControlMode(state.sessionId, state.mode, state.controller);
       renderAll();
@@ -284,6 +308,7 @@ export default defineContentScript({
       const activeSessionId = overlays.snapshot().activeSessionId;
       if (activeSessionId && activeSessionId !== sessionId) return;
       inputPassthrough.reset();
+      agentCursor?.clear();
       const previousHelp = overlays.resetAgentOverlays(sessionId);
       if (previousHelp) {
         void sendHelpFinish(previousHelp.id, "cancelled");
@@ -321,6 +346,8 @@ export default defineContentScript({
         | RecordStartMessage
         | RecordStopMessage
         | RecordCancelMessage
+        | AgentCursorMessage
+        | AgentTaskStateMessage
         | OverlayAgentOverlayResetMessage
         | OverlayAgentStateMessage
         | OverlayAutomationBypassMessage,
@@ -346,6 +373,18 @@ export default defineContentScript({
       }
       if (isInputPassthroughMessage(message)) {
         return inputPassthrough.handleMessage(message, sendResponse);
+      }
+      if (isAgentCursorMessage(message)) {
+        if (overlays.snapshot().activeSessionId === message.sessionId) {
+          agentCursor?.handle(message);
+        }
+        return false;
+      }
+      if (isAgentTaskStateMessage(message)) {
+        if (overlays.snapshot().activeSessionId === message.sessionId) {
+          agentCursor?.setTaskState(message.sessionId, message.sequence, message.state);
+        }
+        return false;
       }
 
       if (isRecordStartMessage(message)) {
@@ -626,6 +665,8 @@ export default defineContentScript({
 
     ctx.onInvalidated(() => {
       videoOverlay.dispose();
+      agentCursor?.dispose();
+      agentCursor = null;
       inputPassthrough.reset();
       hostObserver.disconnect();
       chrome.runtime.onMessage.removeListener(onMessage);
