@@ -33,7 +33,7 @@
   display: none !important;
 }
 
-/* Shared tabs keep native input available; only the floating toolbar receives input. */
+/* Shared tabs block native input while the Agent owns control. */
 .bsk-cooperation,
 .bsk-cooperation-target {
   --bsk-blue: #65abff;

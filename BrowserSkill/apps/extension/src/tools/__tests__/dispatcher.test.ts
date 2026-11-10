@@ -173,6 +173,49 @@ describe("ToolDispatcher", () => {
     vi.unstubAllGlobals();
   });
 
+  it("keeps ordinary tool calls on the legacy path when cooperation is available", async () => {
+    const tab = { id: 7, windowId: 42, active: true, url: "https://example.test" };
+    vi.stubGlobal("chrome", {
+      tabs: {
+        get: vi.fn(async () => tab),
+        query: vi.fn(async () => [tab]),
+      },
+    });
+    const { transport, sent, deliver } = fakeTransport();
+    const sessions = new SessionManager({
+      agentWindow: {
+        create: vi.fn(async () => ({ windowId: 42, initialTabIds: [7] })),
+        remove: vi.fn(),
+        ensureActiveTab: vi.fn(async () => 7),
+      },
+    });
+    await sessions.start("legacy");
+    const cdp = {
+      send: vi.fn(async () => ({ result: { value: true } })),
+    } as unknown as TestDispatcherCdp;
+    const cooperation = new CooperationController({
+      sessions,
+      changed: () => {},
+      readFrames: async () => {
+        throw new Error("cooperation must not run for ordinary tools");
+      },
+      resumeFrames: async () => {},
+    });
+    const run = vi.spyOn(cooperation, "run");
+    const dispatcher = new ToolDispatcher({ transport, sessions, cdp, cooperation });
+    dispatcher.start();
+
+    deliver(makeRequest("tool.evaluate", {
+      session_id: "legacy",
+      expression: "document.body.innerText",
+    }));
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+
+    expect(run).not.toHaveBeenCalled();
+    expect(sent[0]).not.toHaveProperty("error");
+    dispatcher.stop();
+  });
+
   it.each([
     "tool.snapshot",
     "tool.evaluate",

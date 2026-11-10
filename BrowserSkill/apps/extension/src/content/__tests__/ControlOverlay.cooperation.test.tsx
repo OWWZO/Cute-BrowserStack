@@ -54,7 +54,10 @@ describe("ControlOverlay cooperation", () => {
     expect(glow).not.toBeNull();
     expect(glow?.style.pointerEvents).toBe("none");
     expect(glow?.getAttribute("aria-hidden")).toBe("true");
-    expect(container.querySelector('[data-slot="control-overlay-blocker"]')).toBeNull();
+    const humanCanInteract = mode === "human" || mode === "held" || mode === "yielding";
+    const blocker = container.querySelector('[data-slot="control-overlay-blocker"]');
+    if (humanCanInteract) expect(blocker).toBeNull();
+    else expect(blocker).not.toBeNull();
     expect(container.querySelector('[data-slot="control-overlay-card"]')).toBeNull();
     const resume = mode === "human" || mode === "held";
     const action = getByRole("button", {

@@ -73,12 +73,13 @@ describe('classifyFailure', () => {
 
     expect(info.class).toBe('retry_after_fix');
     expect(info.reason).toBe('control_context_invalid');
-    expect(info.hint).toMatch(/cooperate sync/);
+    expect(info.hint).toMatch(/step/);
+    expect(info.hint).not.toMatch(/cooperate sync/);
     expect(info.hint).not.toMatch(/tab borrow/);
   });
 
   it.each([
-    ['cooperation_sync_required', /cooperate sync/],
+    ['cooperation_sync_required', /step/],
     ['tab_not_borrowed', /tab borrow/],
     ['borrow_conflict', /borrow conflict/],
     ['element_not_visible', /Scroll/],

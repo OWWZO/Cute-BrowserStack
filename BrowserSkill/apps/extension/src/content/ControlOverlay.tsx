@@ -215,6 +215,10 @@ export function ControlOverlay({
   const resuming = state?.mode === "held" || state?.mode === "human";
   const StatusIcon = state ? statusIcons[state.mode] : AgentControlIcon;
   const stopping = !state && interrupting;
+  const humanHasControl =
+    state?.mode === "held" ||
+    state?.mode === "human" ||
+    state?.mode === "yielding";
   const actionLabel = resuming
     ? controller
       ? t("controlOverlay.resumeController", { name: controller.name })
@@ -276,7 +280,7 @@ export function ControlOverlay({
   return (
     <>
       <ControlGlow />
-      {!state && <ControlInputBlocker automationBypass={automationBypass} />}
+      {!humanHasControl && <ControlInputBlocker automationBypass={automationBypass} />}
       <AgentTarget target={state?.target} name={controller?.name} />
       <div
         ref={toolbarRef}

@@ -109,7 +109,7 @@ describe("ControlOverlay fallback", () => {
     expect(sendMessage).not.toHaveBeenCalled();
   });
 
-  it("reuses the card and glow while removing fallback input blocking when cooperation arrives", () => {
+  it("keeps page input blocked until the user explicitly takes over", () => {
     const props = {
       visible: true,
       interrupting: false,
@@ -126,9 +126,19 @@ describe("ControlOverlay fallback", () => {
     rerender(<ControlOverlay {...props} state={{ mode: "ready", editing: false, revision: 23 }} />);
     expect(getByRole("toolbar")).toBe(card);
     expect(container.querySelector('[data-slot="control-overlay"]')).toBe(glow);
+    expect(container.querySelector('[data-slot="control-overlay-blocker"]')).not.toBeNull();
+    expect(scroll("wheel")).toBe(false);
+    expect(scroll("touchmove")).toBe(false);
+
+    rerender(<ControlOverlay {...props} state={{ mode: "held", editing: false, revision: 24 }} />);
     expect(container.querySelector('[data-slot="control-overlay-blocker"]')).toBeNull();
     expect(scroll("wheel")).toBe(true);
     expect(scroll("touchmove")).toBe(true);
+
+    rerender(<ControlOverlay {...props} state={{ mode: "ready", editing: false, revision: 25 }} />);
+    expect(container.querySelector('[data-slot="control-overlay-blocker"]')).not.toBeNull();
+    expect(scroll("wheel")).toBe(false);
+    expect(scroll("touchmove")).toBe(false);
     expect(sendMessage).not.toHaveBeenCalled();
   });
 

@@ -251,23 +251,23 @@ const FALLBACK: FailureInfo = {
 const REASON_RULES: Readonly<Record<string, FailureInfo>> = {
   cooperation_sync_required: {
     class: 'retry_after_fix',
-    hint: 'Run cooperate sync again before retrying this action.',
+    hint: 'Retry with step; it refreshes state internally and never replays a failed action.',
   },
   control_context_invalid: {
     class: 'retry_after_fix',
-    hint: 'Run cooperate sync again, then retry this action.',
+    hint: 'Use step to refresh state, then choose a fresh target.',
   },
   observation_required: {
     class: 'retry_after_fix',
-    hint: 'Pass the observation_id returned by cooperate sync.',
+    hint: 'Use step for this action; it obtains fresh state internally.',
   },
   observation_changed: {
     class: 'retry_after_fix',
-    hint: 'The page changed. Run cooperate sync again and re-observe before retrying.',
+    hint: 'The page changed. Use step to refresh state and choose a fresh target.',
   },
   document_changed: {
     class: 'retry_after_fix',
-    hint: 'The document changed. Run cooperate sync again before retrying.',
+    hint: 'The document changed. Use step to refresh state before choosing a target.',
   },
   tab_not_borrowed: {
     class: 'retry_after_fix',

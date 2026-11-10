@@ -4,12 +4,13 @@
 //! it — the extension would otherwise apply the same default
 //! locally.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use bsk_protocol::Method;
 use bsk_protocol::tools::{GetHtmlParams, GetHtmlResult};
 use clap::Args;
+use serde_json::json;
 
 use crate::cli::TOOL_IPC_TIMEOUT;
 use crate::cli::dialogs::print_dialog_summaries;
@@ -35,7 +36,7 @@ pub struct GetHtmlArgs {
     #[arg(long = "max-bytes")]
     pub max_bytes: Option<u32>,
 
-    /// Write HTML to this path instead of stdout.
+    /// Write HTML to this path and print a receipt instead of the page.
     #[arg(long)]
     pub out: Option<PathBuf>,
 }
@@ -53,22 +54,37 @@ fn run(sock: PathBuf, args: GetHtmlArgs, format: Format) -> Result<(), CliError>
         max_bytes: args.max_bytes,
     };
     let reply: GetHtmlResult = call(sock, params)?;
-    if let Some(out) = &args.out {
-        std::fs::write(out, reply.html.as_bytes())
-            .with_context(|| format!("write HTML to {}", out.display()))
-            .map_err(CliError::Local)?;
-    }
+    let written = match &args.out {
+        Some(out) => {
+            std::fs::write(out, reply.html.as_bytes())
+                .with_context(|| format!("write HTML to {}", out.display()))
+                .map_err(CliError::Local)?;
+            Some(out.as_path())
+        }
+        None => None,
+    };
     match format {
         Format::Json => {
-            let json = serde_json::to_string_pretty(&reply)
+            // `--out` already persisted the page; echoing `html` as well would
+            // put the whole document back into the caller's context.
+            let value = match written {
+                Some(out) => receipt(&reply, out),
+                None => {
+                    serde_json::to_value(&reply).map_err(|e| CliError::Local(anyhow::anyhow!(e)))?
+                }
+            };
+            let json = serde_json::to_string_pretty(&value)
                 .map_err(|e| CliError::Local(anyhow::anyhow!(e)))?;
             println!("{json}");
         }
         Format::Human => {
-            if args.out.is_some() {
+            if let Some(out) = written {
                 println!(
-                    "tab={} bytes={} truncated={}",
-                    reply.tab_id, reply.byte_size, reply.truncated
+                    "tab={} bytes={} truncated={} path={}",
+                    reply.tab_id,
+                    reply.byte_size,
+                    reply.truncated,
+                    out.display()
                 );
             } else {
                 println!("{}", reply.html);
@@ -85,6 +101,17 @@ fn run(sock: PathBuf, args: GetHtmlArgs, format: Format) -> Result<(), CliError>
     Ok(())
 }
 
+/// Receipt for `--out`: points at the file instead of repeating its content.
+fn receipt(reply: &GetHtmlResult, out: &Path) -> serde_json::Value {
+    json!({
+        "path": out,
+        "byte_size": reply.byte_size,
+        "truncated": reply.truncated,
+        "tab_id": reply.tab_id,
+        "dialogs": reply.dialogs,
+    })
+}
+
 fn call(sock: PathBuf, params: GetHtmlParams) -> Result<GetHtmlResult, CliError> {
     crate::cli::business_rpc::call::<GetHtmlParams, GetHtmlResult>(
         sock,
@@ -93,4 +120,29 @@ fn call(sock: PathBuf, params: GetHtmlParams) -> Result<GetHtmlResult, CliError>
         Some(params),
         TOOL_IPC_TIMEOUT,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> GetHtmlResult {
+        serde_json::from_value(json!({
+            "html": "<html><body>hello</body></html>",
+            "truncated": false,
+            "byte_size": 31,
+            "tab_id": 7
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn out_receipt_points_at_the_file_without_echoing_html() {
+        let receipt = receipt(&sample(), Path::new("snap/page.html"));
+        assert!(receipt.get("html").is_none(), "{receipt}");
+        assert_eq!(receipt["path"], json!("snap/page.html"));
+        assert_eq!(receipt["byte_size"], json!(31));
+        assert_eq!(receipt["truncated"], json!(false));
+        assert_eq!(receipt["tab_id"], json!(7));
+    }
 }

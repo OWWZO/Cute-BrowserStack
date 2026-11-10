@@ -1681,6 +1681,69 @@ describe('bsk screenshot file output', () => {
   });
 });
 
+describe('bsk get-html file output', () => {
+  const HTML = '<html><body><p>hello</p></body></html>';
+
+  it('writes the page to --out and reports a receipt without echoing html', async () => {
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'bsk-html-'));
+    const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    const capture = makeCapture();
+    const program = buildBskCli({
+      client: new FakeClient(),
+      stdout: capture.out,
+      stderr: capture.err,
+      commandLayer: {
+        getHtml: async () => ({
+          html: HTML,
+          truncated: false,
+          byte_size: HTML.length,
+          tab_id: 7,
+        }),
+      },
+    });
+
+    try {
+      await parse(program, ['--json', '--session', 's1', 'get-html', '--out', 'snap/page.html']);
+
+      expect(await fs.promises.readFile(path.join(dir, 'snap/page.html'), 'utf8')).toBe(HTML);
+      const parsed = JSON.parse(capture.text()) as Record<string, unknown>;
+      expect(parsed.html).toBeUndefined();
+      expect(parsed.path).toBe('snap/page.html');
+      expect(parsed.byte_size).toBe(HTML.length);
+      expect(parsed.tab_id).toBe(7);
+      expect(parsed.artifacts).toEqual([
+        { relativePath: 'snap/page.html', size: Buffer.byteLength(HTML), mime: 'text/html' },
+      ]);
+    } finally {
+      cwdSpy.mockRestore();
+      await fs.promises.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('still prints the page when --out is omitted', async () => {
+    const capture = makeCapture();
+    const program = buildBskCli({
+      client: new FakeClient(),
+      stdout: capture.out,
+      stderr: capture.err,
+      commandLayer: {
+        getHtml: async () => ({
+          html: HTML,
+          truncated: false,
+          byte_size: HTML.length,
+          tab_id: 7,
+        }),
+      },
+    });
+
+    await parse(program, ['--json', '--session', 's1', 'get-html']);
+
+    const parsed = JSON.parse(capture.text()) as Record<string, unknown>;
+    expect(parsed.html).toBe(HTML);
+    expect(parsed.path).toBeUndefined();
+  });
+});
+
 describe('bsk screenshot write failures', () => {
   const PNG_BYTES = Buffer.from('fake-png-bytes');
 

@@ -16,7 +16,6 @@ import { CutePage, type BskSessionHandle } from './cute-page.js';
 import type { IBrowserFactory } from '../runtime.js';
 import type { BskSessionTransport } from '../bsk/transport.js';
 import type { Method } from '../bsk/methods.js';
-import { BskSiteActionContext } from '../bsk/site-action-context.js';
 
 /** Specifier kept in a variable so TS does not try to resolve it at build time. */
 const BSK_MODULE_SPECIFIER = '../bsk/index.js';
@@ -86,13 +85,12 @@ export class BskBrowserFactory implements IBrowserFactory {
     const transport = await bsk.connectBskSession({
       ...(opts.session?.trim() ? { sessionId: opts.session.trim() } : {}),
     });
-    const actionContext = new BskSiteActionContext(transport, transport.sessionId);
 
     const handle: BskSessionHandle = {
       sessionId: transport.sessionId,
       transportKind: transport.kind,
       call: <T>(method: string, params: unknown, callOpts?: { timeoutMs?: number; signal?: AbortSignal }) =>
-        actionContext.call<T>(method as Method, params, callOpts),
+        transport.call<T>(method as Method, params, callOpts),
     };
 
     this._transport = transport;

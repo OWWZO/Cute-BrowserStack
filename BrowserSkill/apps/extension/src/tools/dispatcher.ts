@@ -751,9 +751,9 @@ export class ToolDispatcher {
           this.cooperation!.run(req, cdp, signal, run),
         );
       }
-      return this.cooperation && this.cdp
-        ? this.cooperation.run(req, this.cdp, signal, run)
-        : run();
+      // Shared control is opt-in: normal tools keep the legacy direct path.
+      // Explicit tool.cooperate calls still use the controller above.
+      return run();
     };
     const autoBorrow = this.tryStartAutoBorrow(req, signal);
     if (!autoBorrow) return dispatchMain();

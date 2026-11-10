@@ -1,6 +1,7 @@
 /**
  * One browser action, one optional readiness wait, then one read-only sync.
- * This command never performs a business sequence and never replays an action.
+ * A proven no-effect failure also refreshes state for replanning, but the
+ * command never performs a business sequence and never replays an action.
  */
 
 import { BskRpcError, BskUsageError } from '../errors.js';
@@ -194,6 +195,18 @@ function exitCodeFor(error: unknown): number {
   return error instanceof BskRpcError && error.code === 'cancelled' ? 130 : 1;
 }
 
+function noEffect(error: unknown): boolean {
+  if (!(error instanceof BskRpcError)) return false;
+  if (error.code === 'cancelled' || error.code === 'user_aborted') return false;
+  const data = error.data;
+  return (
+    typeof data === 'object' &&
+    data !== null &&
+    !Array.isArray(data) &&
+    (data as Record<string, unknown>).effect_state === 'none'
+  );
+}
+
 function verifyPolicy(reply: CooperateResult, policy: ControlPolicy): void {
   if (reply.context_id === undefined) return;
   if (policy === 'target' && reply.control_policy !== 'target') {
@@ -216,6 +229,27 @@ function verifyPolicy(reply: CooperateResult, policy: ControlPolicy): void {
   }
 }
 
+async function syncState(
+  client: BskCaller,
+  args: StepArgs,
+  tabId: number | undefined,
+): Promise<CooperateResult> {
+  const policy = args.policy ?? 'auto';
+  const reply = await client.call<CooperateResult>(
+    METHODS.toolCooperate,
+    {
+      control_policy: policy,
+      session_id: args.sessionId,
+      action: 'sync',
+      ...(tabId === undefined ? {} : { tab_id: tabId }),
+      timeout_ms: 1_000,
+    } satisfies CooperateParams,
+    { timeoutMs: 35_000 },
+  );
+  verifyPolicy(reply, policy);
+  return reply;
+}
+
 export async function step(client: BskCaller, args: StepArgs): Promise<BskCommandExit> {
   const prepared = prepareStep(args);
   const started = Date.now();
@@ -231,7 +265,7 @@ export async function step(client: BskCaller, args: StepArgs): Promise<BskComman
       },
     );
   } catch (error) {
-    const result = {
+    const result: Record<string, unknown> = {
       ok: false,
       phase: 'action',
       action: { error: failure(error) },
@@ -239,6 +273,18 @@ export async function step(client: BskCaller, args: StepArgs): Promise<BskComman
       rpc_calls: 1,
       elapsed_ms: Date.now() - started,
     };
+    // A refusal proven not to have dispatched leaves the old refs stale after
+    // navigation. Refresh once so the caller can replan without a separate
+    // cooperate command. Never repeat the failed action here.
+    if (noEffect(error)) {
+      result.rpc_calls = 2;
+      try {
+        result.post = await syncState(client, args, args.tabId);
+      } catch (syncError) {
+        result.post_error = failure(syncError);
+      }
+      result.elapsed_ms = Date.now() - started;
+    }
     return new BskCommandExit(result, exitCodeFor(error));
   }
   const actionMs = Date.now() - started;
@@ -280,20 +326,8 @@ export async function step(client: BskCaller, args: StepArgs): Promise<BskComman
   const readinessMs = Date.now() - started - actionMs;
 
   rpcCalls += 1;
-  const policy = args.policy ?? 'auto';
   try {
-    const post = await client.call<CooperateResult>(
-      METHODS.toolCooperate,
-      {
-        control_policy: policy,
-        session_id: args.sessionId,
-        action: 'sync',
-        ...(tabId === undefined ? {} : { tab_id: tabId }),
-        timeout_ms: 1_000,
-      } satisfies CooperateParams,
-      { timeoutMs: 35_000 },
-    );
-    verifyPolicy(post, policy);
+    const post = await syncState(client, args, tabId);
     result.post = post;
     if (post.context_id === undefined) exitCode = Math.max(exitCode, 1);
   } catch (error) {

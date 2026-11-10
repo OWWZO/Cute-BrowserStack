@@ -54,6 +54,7 @@ import { LocalIpcClient } from './bsk/local/local-ipc-client.js';
 import { runBskAdapterCli } from './bsk-adapter-cli.js';
 import type {
   ActionExpectation,
+  GetHtmlResult,
   MouseButton,
   ScreenshotScope,
   TabScope,
@@ -635,6 +636,8 @@ function humanLine(label: string, result: unknown, sessionId?: string): string {
     'count',
     'ref_count',
     'truncated',
+    'path',
+    'byte_size',
   ]) {
     const value = record[key];
     if (
@@ -1571,7 +1574,7 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
     .option('--tab-id <n>', 'tab id used by tab-scoped commands', (value: string) =>
       parseInteger(value, '--tab-id'),
     )
-    .option('--context <id>', 'control context returned by cooperate sync')
+    .option('--context <id>', 'internal control context')
     .option('--observation <id>', 'explicit observation id for visual or untargeted actions')
     .option(
       '--expect <json>',
@@ -2023,15 +2026,41 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
   const getHtml = program.command('get-html').description('return page HTML');
   getHtml
     .option('--ref <ref>')
-    .option('--max-bytes <n>', 'maximum bytes', (value: string) => parseInteger(value, '--max-bytes'));
-  addAction(runtime, getHtml, 'get-html', (_positional, local, client, root) =>
-    runtime.command('getHtml')(client, {
+    .option('--max-bytes <n>', 'maximum bytes', (value: string) => parseInteger(value, '--max-bytes'))
+    .option('--out <path>', 'write HTML to a file and print a receipt instead of the page');
+  addAction(runtime, getHtml, 'get-html', async (_positional, local, client, root) => {
+    const result = await runtime.command('getHtml')(client, {
       sessionId: requiredSession(root, 'get-html'),
       tabId: root.tabId,
       ref: typeof local.ref === 'string' ? local.ref : undefined,
       maxBytes: typeof local.maxBytes === 'number' ? local.maxBytes : undefined,
-    }),
-  );
+    }) as GetHtmlResult;
+    const out = typeof local.out === 'string' ? local.out : undefined;
+    if (out === undefined) return result;
+    const absolute = path.resolve(out);
+    const bytes = Buffer.from(result.html, 'utf8');
+    try {
+      await fs.promises.mkdir(path.dirname(absolute), { recursive: true });
+      await fs.promises.writeFile(absolute, bytes);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new BskUsageError(
+        `HTML fetched (${bytes.length} bytes) but could not be written to "${out}": ${reason}; `
+        + 'retry with a writable relative --out path',
+      );
+    }
+    const relativePath = path.relative(process.cwd(), absolute).split(path.sep).join('/');
+    // 与 extract / screenshot 同一套产物登记协议：路径必须是 cwd 相对路径，
+    // 并且不再回显 html 正文。
+    return {
+      path: relativePath,
+      byte_size: result.byte_size,
+      truncated: result.truncated,
+      tab_id: result.tab_id,
+      ...(result.dialogs === undefined ? {} : { dialogs: result.dialogs }),
+      artifacts: [{ relativePath, size: bytes.length, mime: 'text/html' }],
+    };
+  });
 
   const evaluate = program.command('evaluate <expression>').description('evaluate JavaScript in the page');
   evaluate
@@ -2427,7 +2456,7 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
 
   const cooperateCommand = program
     .command('cooperate <action>')
-    .description('enable, inspect, synchronize, or wait for shared-tab control');
+    .description('internal shared-control maintenance');
   cooperateCommand
     .addOption(
       new CommanderOption('--policy <policy>', 'auto, strict, or target (sync/enable only)')
@@ -2462,7 +2491,7 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
 
   const stepCommand = program
     .command('step')
-    .description('execute exactly one action, optionally wait, then synchronize state');
+    .description('execute exactly one action, optionally wait, then refresh state');
   stepCommand
     .addOption(
       new CommanderOption('--action <action>', 'one browser action')
@@ -2481,7 +2510,7 @@ function createBskCli(options: BskCliBuildOptions): { cli: Command; runtime: Bsk
     )
     .option('--params <json>', 'action protocol fields as a JSON object')
     .addOption(
-      new CommanderOption('--policy <policy>', 'post-action sync policy')
+      new CommanderOption('--policy <policy>', 'post-action state refresh policy')
         .choices(['auto', 'strict', 'target'])
         .default('auto'),
     )

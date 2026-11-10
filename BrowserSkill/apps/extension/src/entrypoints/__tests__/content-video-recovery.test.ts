@@ -339,7 +339,7 @@ it("hides only control UI and restores the latest cooperation state when hints r
   await vi.advanceTimersByTimeAsync(1100);
   expect(f.visible("cooperation-toolbar")).toBe(true);
   expect(f.visible("control-overlay")).toBe(true);
-  expect(f.visible("control-overlay-blocker")).toBe(false);
+  expect(f.visible("control-overlay-blocker")).toBe(true);
   expect(f.find(".bsk-cooperation-target")).not.toBeNull();
   f.preference(true);
   expect(f.visible("cooperation-toolbar")).toBe(false);

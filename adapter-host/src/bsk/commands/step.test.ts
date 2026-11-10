@@ -139,6 +139,57 @@ describe('step', () => {
     expect(client.calls.map((call) => call.method)).toEqual([METHODS.toolClick]);
   });
 
+  it('refreshes state after a proven no-effect failure without replaying the action', async () => {
+    const client = new RecordingCaller()
+      .reply(METHODS.toolClick, new BskRpcError({
+        code: 'permission_denied',
+        message: 'stale target',
+        data: { reason: 'control_context_invalid', effect_state: 'none' },
+      }))
+      .reply(METHODS.toolCooperate, {
+        context_id: 'ctx-new',
+        control_policy: 'target',
+        observation: { text: '@vom 1', observation_id: 'obs-new' },
+      });
+    const result = await step(client, {
+      sessionId: 's1',
+      action: 'click',
+      params: { ref: '@e1' },
+      policy: 'auto',
+    });
+    expect(result.exitCode).toBe(1);
+    expect(value(result)).toMatchObject({
+      ok: false,
+      phase: 'action',
+      action_replayed: false,
+      rpc_calls: 2,
+      post: { context_id: 'ctx-new' },
+    });
+    expect(client.calls.map((call) => call.method)).toEqual([
+      METHODS.toolClick,
+      METHODS.toolCooperate,
+    ]);
+    expect(client.callsOf(METHODS.toolClick)).toHaveLength(1);
+  });
+
+  it('does not refresh after cancellation even when no effect was applied', async () => {
+    const client = new RecordingCaller().reply(
+      METHODS.toolClick,
+      new BskRpcError({
+        code: 'cancelled',
+        message: 'caller stopped',
+        data: { effect_state: 'none' },
+      }),
+    );
+    const result = await step(client, {
+      sessionId: 's1',
+      action: 'click',
+      params: { ref: '@e1' },
+    });
+    expect(result.exitCode).toBe(130);
+    expect(client.calls.map((call) => call.method)).toEqual([METHODS.toolClick]);
+  });
+
   it('rejects an unacknowledged target policy but preserves the delivered action', async () => {
     const client = new RecordingCaller()
       .reply(METHODS.toolClick, { tab_id: 42, delivered: true })

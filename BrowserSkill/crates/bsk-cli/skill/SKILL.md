@@ -99,7 +99,8 @@ Prefer refs for iframe/shadow-root targets; CSS selectors search the main docume
 
 - `select` uses the option's value, not its visible label.
 
-Read accessibility with `snapshot`, markup with `get-html`, or screenshots.
+Read accessibility with `snapshot`, markup with `get-html` (pass
+`--out <file>`; the CLI then prints a receipt instead of the page), or screenshots.
 Inspect unknown effects before retrying.
 
 ## Native dialogs
